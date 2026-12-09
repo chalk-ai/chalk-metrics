@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/chalk-ai/chalk-metrics/compare/v0.0.6...v0.0.7) - 2026-12-09
+
+### Added
+
+- record histogram observations in batches
+- optionally retain idle series across flushes
+- record string tags without allocating through borrowed <Metric>Ref structs
+
+### Fixed
+
+- keep tag sets that share a hash as separate series
+- compare tag keys as well as values; correct collision and error-bound docs
+- detect tag-hash collisions on series lookup
+- saturate the idle-flush counter
+- compare tag keys as well as values; correct collision and error-bound docs
+- detect tag-hash collisions on series lookup
+- limit worker errors per exporter, report them at shutdown, restart the raw interval after an early drain
+- send StatsD datagrams while formatting, count drops, drain raw samples sooner
+
+### Other
+
+- Restack idle retention and preserve flush semantics for gauges and batches
+- Restack borrowed tag recording on the updated lookup and batch APIs
+- Merge main into the sketch and series lookup changes
+- *(deps)* update serde_json to 1.0.157
+- create series in one out-of-line function; generated code keeps only the hit path
+- record through the plain entry match again; one non-generic function for colliding tag sets
+- keep the probing loop out of generated code; compare tags by pointer first
+- a new series is not compared and a hit is compared once
+- use the std hasher for tag hashes again
+- keep each metric's expansion small to restore macro compile time
+- estimate StatsD percentiles in one sketch walk
+- hash tag values with foldhash
+- faster sketch walks with identical output
+- write the touched flag only when retention is on and it is not already set
+- exercise idle eviction under concurrency; leave the gauge path untouched
+- drop dead tag-trait methods; describe the single hash path
+- drop Debug from borrowed metric structs and the owned tags_match shim
+- keep each metric's expansion small to restore macro compile time
+- estimate StatsD percentiles in one sketch walk
+- hash tag values with foldhash
+- faster sketch walks with identical output
+- Merge branch 'main' into claude/benchmark-goals-report-a57568
+- Add goalpost benchmarks and an allocation-budget test
+
 ## [0.0.6](https://github.com/chalk-ai/chalk-metrics/compare/v0.0.5...v0.0.6) - 2026-11-17
 
 ### Fixed
