@@ -76,6 +76,7 @@ impl MetricsClientBuilder {
     }
 
     /// Set the counter, gauge, and sketch flush interval (default: 10 seconds).
+    /// Gauges export only when recorded since the previous flush.
     /// Raw observations use `raw_sample_flush_interval` independently.
     pub fn flush_interval(mut self, interval: Duration) -> Self {
         assert!(!interval.is_zero(), "flush interval must be positive");
@@ -236,13 +237,9 @@ impl MetricsClient {
         self.aggregator.dropped_raw_samples()
     }
 
-    /// Number of recordings whose tags differed from the series already stored
-    /// under the same 64-bit tag hash. Such a recording is still added to the
-    /// existing series, so a non-zero value means two series were merged.
-    ///
-    /// Only macro-generated metrics are checked, and they record through the
-    /// global client. The string recording methods on this type take the hash
-    /// from the caller, so a client used only through them reports zero.
+    /// Number of lookups that encountered a different tag set with the same
+    /// metric name, namespace, kind and tag hash. Each lookup counts at most
+    /// once, including a lookup for a batch. Each tag set keeps its own series.
     pub fn tag_hash_collisions(&self) -> u64 {
         self.aggregator.tag_hash_collisions()
     }
@@ -271,8 +268,9 @@ pub fn dropped_raw_samples() -> u64 {
     GLOBAL.get().map_or(0, MetricsClient::dropped_raw_samples)
 }
 
-/// Number of tag-hash collisions seen by the global client (see
-/// [`MetricsClient::tag_hash_collisions`]). Returns zero before initialization.
+/// Number of recordings on the global client that stepped past a different tag
+/// set with the same hash (see [`MetricsClient::tag_hash_collisions`]). Such
+/// tag sets are kept as separate series. Returns zero before initialization.
 pub fn tag_hash_collisions() -> u64 {
     GLOBAL.get().map_or(0, MetricsClient::tag_hash_collisions)
 }
@@ -295,6 +293,7 @@ extern "C" fn atexit_handler() {
 // ── Recording API ──────────────────────────────────────────────────────
 
 /// Record a count delta. No-op if the client is not initialized.
+/// `make_tags` runs on every initialized call to compare tag values on hash matches.
 #[inline]
 pub fn record_count(
     metric_name: &'static str,
@@ -308,12 +307,12 @@ pub fn record_count(
         namespace,
         tags_hash,
         make_tags,
-        |_| true,
         delta,
     );
 }
 
-/// Recording support for macro-generated metrics with compile-time name fingerprints.
+/// Compatibility recording support with compile-time name fingerprints.
+/// `make_tags` runs on every initialized call to verify tag identity.
 #[doc(hidden)]
 #[inline]
 pub fn record_count_named(
@@ -321,17 +320,17 @@ pub fn record_count_named(
     namespace: &'static [&'static str],
     tags_hash: u64,
     make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
-    tags_match: impl FnOnce(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
     delta: i64,
 ) {
     if let Some(client) = GLOBAL.get() {
         client
             .aggregator
-            .record_count_named(name, namespace, tags_hash, make_tags, tags_match, delta);
+            .record_count_named(name, namespace, tags_hash, make_tags, delta);
     }
 }
 
 /// Record a gauge value. No-op if the client is not initialized.
+/// `make_tags` runs on every initialized call to compare tag values on hash matches.
 #[inline]
 pub fn record_gauge(
     metric_name: &'static str,
@@ -345,12 +344,12 @@ pub fn record_gauge(
         namespace,
         tags_hash,
         make_tags,
-        |_| true,
         value,
     );
 }
 
-/// Recording support for macro-generated metrics with compile-time name fingerprints.
+/// Compatibility recording support with compile-time name fingerprints.
+/// `make_tags` runs on every initialized call to verify tag identity.
 #[doc(hidden)]
 #[inline]
 pub fn record_gauge_named(
@@ -358,17 +357,17 @@ pub fn record_gauge_named(
     namespace: &'static [&'static str],
     tags_hash: u64,
     make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
-    tags_match: impl FnOnce(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
     value: f64,
 ) {
     if let Some(client) = GLOBAL.get() {
         client
             .aggregator
-            .record_gauge_named(name, namespace, tags_hash, make_tags, tags_match, value);
+            .record_gauge_named(name, namespace, tags_hash, make_tags, value);
     }
 }
 
 /// Record a histogram value. No-op if the client is not initialized.
+/// `make_tags` runs on every initialized call to compare tag values on hash matches.
 #[inline]
 pub fn record_histogram(
     metric_name: &'static str,
@@ -382,12 +381,12 @@ pub fn record_histogram(
         namespace,
         tags_hash,
         make_tags,
-        |_| true,
         value,
     );
 }
 
-/// Recording support for macro-generated metrics with compile-time name fingerprints.
+/// Compatibility recording support with compile-time name fingerprints.
+/// `make_tags` runs on every initialized call to verify tag identity.
 #[doc(hidden)]
 #[inline]
 pub fn record_histogram_named(
@@ -395,19 +394,90 @@ pub fn record_histogram_named(
     namespace: &'static [&'static str],
     tags_hash: u64,
     make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
-    tags_match: impl FnOnce(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
     value: f64,
 ) {
     if let Some(client) = GLOBAL.get() {
         client
             .aggregator
-            .record_histogram_named(name, namespace, tags_hash, make_tags, tags_match, value);
+            .record_histogram_named(name, namespace, tags_hash, make_tags, value);
+    }
+}
+
+/// Recording support for generated metrics with allocation-free borrowed tag comparisons.
+/// `matches` must compare all exported tag keys and values against the supplied slice.
+#[doc(hidden)]
+#[inline]
+pub fn record_count_matched(
+    name: MetricName,
+    namespace: &'static [&'static str],
+    tags_hash: u64,
+    matches: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+    make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
+    delta: i64,
+) {
+    if let Some(client) = GLOBAL.get() {
+        client
+            .aggregator
+            .record_count_matched(name, namespace, tags_hash, matches, make_tags, delta);
+    }
+}
+
+/// Recording support for generated metrics with allocation-free borrowed tag comparisons.
+/// `matches` must compare all exported tag keys and values against the supplied slice.
+#[doc(hidden)]
+#[inline]
+pub fn record_gauge_matched(
+    name: MetricName,
+    namespace: &'static [&'static str],
+    tags_hash: u64,
+    matches: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+    make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
+    value: f64,
+) {
+    if let Some(client) = GLOBAL.get() {
+        client
+            .aggregator
+            .record_gauge_matched(name, namespace, tags_hash, matches, make_tags, value);
+    }
+}
+
+/// Recording support for generated metrics with allocation-free borrowed tag comparisons.
+/// `matches` must compare all exported tag keys and values against the supplied slice.
+#[doc(hidden)]
+#[inline]
+pub fn record_histogram_matched(
+    name: MetricName,
+    namespace: &'static [&'static str],
+    tags_hash: u64,
+    matches: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+    make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
+    value: f64,
+) {
+    record_histogram_batch_matched(name, namespace, tags_hash, matches, make_tags, &[value]);
+}
+
+/// Batch recording support for generated histograms with borrowed tag comparisons.
+#[doc(hidden)]
+#[inline]
+pub fn record_histogram_batch_matched(
+    name: MetricName,
+    namespace: &'static [&'static str],
+    tags_hash: u64,
+    matches: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+    make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
+    values: &[f64],
+) {
+    if let Some(client) = GLOBAL.get() {
+        client
+            .aggregator
+            .record_histogram_batch_matched(name, namespace, tags_hash, matches, make_tags, values);
     }
 }
 
 // ── Local client recording API (for testing) ───────────────────────────
 
 impl MetricsClient {
+    /// Record using fully materialized tags; `make_tags` runs on every call.
     pub fn record_count(
         &self,
         metric_name: &'static str,
@@ -420,6 +490,7 @@ impl MetricsClient {
             .record_count(metric_name, namespace, tags_hash, make_tags, delta);
     }
 
+    /// Record using fully materialized tags; `make_tags` runs on every call.
     pub fn record_gauge(
         &self,
         metric_name: &'static str,
@@ -432,6 +503,7 @@ impl MetricsClient {
             .record_gauge(metric_name, namespace, tags_hash, make_tags, value);
     }
 
+    /// Record using fully materialized tags; `make_tags` runs on every call.
     pub fn record_histogram(
         &self,
         metric_name: &'static str,

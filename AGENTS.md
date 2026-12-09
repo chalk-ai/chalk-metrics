@@ -43,11 +43,11 @@ Guidance for coding agents working in this repository.
 - Every metric with tags also expands to a borrowed `<Metric>Ref<'a>` struct (string tags `&'a str`, enum tags the enum; same fields, order, aliases, visibility). It owns the recording logic (`tags_hash`, `tags_match`, `export_pairs`); the owned struct's `record`/`record_value` call `self.borrowed()`, so both forms are one series and the tag hash is identical. Recording through `Ref` allocates nothing on a hit. Untagged metrics have no `Ref` struct
 
 ### Aggregation
-- `src/aggregator/striped_map.rs` — 64-stripe concurrent map using `parking_lot::Mutex` and the `hashbrown` `Entry` API
-- Uses `&'static str` pointer address for metric identity hashing (no u16 discriminant)
-- Generated `tags_hash()` uses `__private::tag_hasher()` (foldhash `quality::FixedState`, fixed seed); `tests/tag_hash_quality.rs` guards against collisions. A series is identified by metric, namespace, kind and the 64-bit tag hash. On a lookup hit the generated `tags_match` compares tag values (`MetricTag::value_str`, no allocation); a mismatch increments `tag_hash_collisions` and the value still goes into the existing series
+- `src/aggregator/striped_map.rs` — 64-stripe concurrent map using `parking_lot::Mutex` and `hashbrown` with borrowed lookups
+- Hashes metric name contents; compares namespace, name, kind, and actual tag pairs on hash matches
+- Generated recording compares borrowed tags on hits; low-level closure APIs materialize tags on every call
 - `src/aggregator/count.rs` — lock-free `AtomicI64` (swap-to-zero on flush)
-- `src/aggregator/gauge.rs` — lock-free `AtomicU64` storing f64 as bits (persists across flushes)
+- `src/aggregator/gauge.rs` — lock-free `AtomicU64` storing f64 as bits (consumed on flush)
 - `src/aggregator/sketch.rs` — UDD Sketch for approximate quantiles (from Timescale, Apache 2.0)
 - `src/aggregator/histogram.rs` — `parking_lot::Mutex<UDDSketch>` (swapped for a fresh sketch on flush)
 
@@ -67,6 +67,6 @@ Guidance for coding agents working in this repository.
 - Tag types implement the hidden `MetricTag` trait, whose `type Ref<'a>` is `&'a str` (string tags) or `Self` (enum tags); `TagRef` is the borrowed-value trait (`value_str`, `export_value`). The owned struct records through `borrowed()`, so the `Ref` struct's derived `Hash` is the only tag hash and both forms are one series by construction
 
 ### Flush Behavior
-- Counts and histograms are drained from the map on flush
-- Gauges persist across flushes
+- Counts, gauges, and histograms are drained from the map on flush
+- Gauges export the latest value recorded since the previous flush
 - Tags data is `Arc`-shared — flush does a cheap pointer bump, no string copies

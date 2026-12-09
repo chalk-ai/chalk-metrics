@@ -8,7 +8,10 @@
 //! Define your metrics with Rust macros, then record metrics with
 //! low overhead and cached tag data. Each
 //! metric is a struct with a `.record()` method that enforces the correct
-//! value type at compile time.
+//! value type at compile time. Histograms also accept arrays, slices, and vectors
+//! of observations via `.batch_record(values)`, hashing the shared tags once per batch.
+//! Gauges export the latest value recorded since the previous flush and stop
+//! exporting when recording stops.
 //!
 //! ## Quick Start
 //!

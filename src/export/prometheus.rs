@@ -16,9 +16,8 @@ pub const DEFAULT_BUCKET_BOUNDARIES: &[f64] = &[
 /// format and stores the result for retrieval via [`Self::get_metrics_text`].
 ///
 /// Counters are per-flush deltas, not cumulative totals. A series is absent
-/// from the text when it was not recorded in the last interval (gauges
-/// persist). `# HELP` and `# TYPE` lines repeat for every series. The output is
-/// therefore not suitable for direct Prometheus scraping of counters or
+/// from the text when it was not recorded in the last interval. `# HELP` and
+/// `# TYPE` lines repeat for every series. The output is therefore not suitable for direct Prometheus scraping of counters or
 /// multi-series metrics.
 ///
 /// This exporter does not serve HTTP — it is the caller's responsibility
