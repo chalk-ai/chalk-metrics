@@ -1,5 +1,35 @@
 use std::borrow::Cow;
 
+/// Whether `stored` (the tags of an existing series) holds exactly the keys and
+/// values in `mine`, in order, skipping entries of `mine` whose value is `None`
+/// (an optional tag that is not set). One shared function, so generated metrics
+/// only build the small `mine` array.
+#[doc(hidden)]
+pub fn tags_match(
+    stored: &[(&'static str, Cow<'static, str>)],
+    mine: &[(&'static str, Option<&str>)],
+) -> bool {
+    let mut stored = stored.iter();
+    for (key, value) in mine {
+        let Some(value) = value else {
+            continue;
+        };
+        match stored.next() {
+            Some((stored_key, stored_value))
+                if same_str(stored_key, key) && same_str(stored_value, value) => {}
+            _ => return false,
+        }
+    }
+    stored.next().is_none()
+}
+
+/// Equal strings, checking for the very same static first so the common hit
+/// compares two pointers and lengths instead of the bytes. Deliberately not
+/// `#[inline]`: inlining it into every generated metric slows compilation.
+fn same_str(a: &str, b: &str) -> bool {
+    (a.len() == b.len() && std::ptr::eq(a.as_ptr(), b.as_ptr())) || a == b
+}
+
 /// A content-based name fingerprint computed at compile time by generated metrics.
 /// The fields are private so callers cannot provide a hash inconsistent with the name.
 #[doc(hidden)]
@@ -35,11 +65,38 @@ impl MetricName {
 pub trait MetricTag {
     const EXPORT_NAME: &'static str;
 
-    fn export_value(&self) -> Cow<'static, str>;
+    /// The borrowed form used by a metric's `Ref` struct: `&'a str` for string
+    /// tags, `Self` for enum tags.
+    type Ref<'a>: TagRef
+    where
+        Self: 'a;
 
-    /// Compare an exported value without allocating when supported by the tag type.
-    fn matches_value(&self, value: &str) -> bool {
-        self.export_value().as_ref() == value
+    /// This tag as its borrowed form. Hashes and compares like `self`.
+    fn tag_ref(&self) -> Self::Ref<'_>;
+}
+
+/// Borrowed tag values held by generated `Ref` structs.
+///
+/// Generated owned structs record through their `Ref` struct, so the `Ref`
+/// struct's derived `Hash` is the only tag hash and both forms share one series
+/// by construction.
+#[doc(hidden)]
+pub trait TagRef: Copy + std::hash::Hash {
+    /// The exported value without allocating.
+    fn value_str(&self) -> &str;
+
+    /// The exported value as stored on first insert.
+    fn export_value(&self) -> Cow<'static, str>;
+}
+
+impl TagRef for &str {
+    #[inline]
+    fn value_str(&self) -> &str {
+        self
+    }
+
+    fn export_value(&self) -> Cow<'static, str> {
+        Cow::Owned((*self).to_owned())
     }
 }
 

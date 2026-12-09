@@ -141,8 +141,21 @@ fn main() {
         resolver_status: Status::Success,
         resolver_fqn: Some(Endpoint::from("my.resolver.fqn")),
     }.record(0.005);
+
+    // Borrowed form: every metric with tags also has a `<Metric>Ref<'a>` struct
+    // whose string tags are `&str`. It records the same series without
+    // allocating a `String` per call.
+    HttpRequestCountRef {
+        endpoint: "/api",
+        status: Status::Success,
+    }.record();
 }
 ```
+
+Use the owned struct when you already hold the tag values or build them once and
+reuse them. Use the `Ref` struct on hot paths where you have a `&str` and would
+otherwise build `Endpoint::from(..)` just to record: recording through it
+allocates nothing once the series exists. Both forms are the same series.
 
 ## Macro Reference
 
@@ -257,6 +270,12 @@ A binding module still registers the generated classes with Python. That
 registration is handled by the metric-binding layer.
 
 Generated metric structs expose `NAME`, `namespace()`, `export_pairs()`, and type-specific recording methods. Count metrics support `.record()` and `.record_value(i64)`. Gauge and histogram metrics support `.record(f64)`. Histograms also accept arrays, slices, and vectors of `f64` via `.batch_record(values)`. A nonempty batch shares one tag hash and series lookup across all observations. An empty batch does nothing.
+
+Every metric with at least one tag also gets a borrowed struct named `<Metric>Ref<'a>` with the same field names, order, aliases, and visibility. String tags are `&'a str`, enum tags are the enum itself, and optional tags are `Option<..>` of those. It is `Copy` and has the same recording methods, including `batch_record` for histograms. `metric.borrowed()` returns the `Ref` view of an owned struct. An owned struct and a `Ref` struct with equal values record into one series (their tag hashes are identical). Metrics without tags have no `Ref` struct.
+
+```rust
+HttpRequestCountRef { endpoint: "/api", status: Status::Success }.record();
+```
 
 ## Migrating From JSON Codegen
 
@@ -407,8 +426,17 @@ chalk_metrics::client::builder()
     .initial_error(0.001)            // histogram starting relative error
     .raw_sample_queue_capacity(16_384) // queued original observations
     .raw_sample_flush_interval(Duration::from_millis(100))
+    .retain_idle_series(0)           // flushes an idle series is kept (default: 0)
     .init();                         // or .try_init() for Result
 ```
+
+By default every flush removes count and histogram series from the aggregation
+map, so the first record of a series after a flush rebuilds its cached tags.
+`retain_idle_series(n)` with `n > 0` keeps a series, tags included, until it
+has gone `n` consecutive flushes without a record. Retained series that were not
+recorded since the previous flush export nothing; a count recorded to a net zero
+still exports `0`. Gauges are removed at every flush. Idle series cost memory until they are
+evicted, so keep `n` small when tag cardinality is high.
 
 `initial_error` is the relative error a histogram starts with, not a bound that
 holds forever. When a histogram needs more than `max_buckets` buckets, adjacent

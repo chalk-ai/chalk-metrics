@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chalk_metrics::__private::MetricTag;
+use chalk_metrics::__private::{MetricTag, TagRef};
 use chalk_metrics::export::{
     DistributionInput, ExportError, Exporter, FlushedMetric, FlushedValue, RawDistributionPoint,
 };
@@ -28,6 +28,18 @@ impl Hash for CollidingTag {
 
 impl MetricTag for CollidingTag {
     const EXPORT_NAME: &'static str = "original";
+
+    type Ref<'a> = &'a CollidingTag;
+
+    fn tag_ref(&self) -> Self::Ref<'_> {
+        self
+    }
+}
+
+impl TagRef for &CollidingTag {
+    fn value_str(&self) -> &str {
+        &self.0
+    }
 
     fn export_value(&self) -> Cow<'static, str> {
         self.0.clone().into()
@@ -135,7 +147,7 @@ fn generated_metrics_compare_optional_aliased_tags_on_hash_matches() {
         histogram.batch_record([]);
         assert_eq!(TAG_HASH_CALLS.load(Ordering::Relaxed), before);
         let batch = [base * 10.0, base, base];
-        histogram.batch_record(batch);
+        histogram.borrowed().batch_record(batch);
         // One hash of each of the two tags, independent of the number of observations.
         assert_eq!(TAG_HASH_CALLS.load(Ordering::Relaxed) - before, 2);
         for value in [base].into_iter().chain(batch) {
