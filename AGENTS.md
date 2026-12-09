@@ -42,11 +42,11 @@ Guidance for coding agents working in this repository.
 - Associated const `NAME` and method `namespace()` provide metric identity
 
 ### Aggregation
-- `src/aggregator/striped_map.rs` — 64-stripe concurrent map using `parking_lot::Mutex` and the `hashbrown` `Entry` API
-- Uses `&'static str` pointer address for metric identity hashing (no u16 discriminant)
-- Generated `tags_hash()` uses the std `DefaultHasher`. A series is identified by metric, namespace, kind, the 64-bit tag hash and a probe index. On a lookup hit the generated `tags_match` compares tag keys and values (`MetricTag::value_str`, no allocation); tag sets that share a hash become separate series (probe 0, 1, ... up to 8 per hash, then the last one is shared) and `tag_hash_collisions` counts recordings that stepped past another tag set. The string recording functions pass `|_| true`, so they always use probe 0
+- `src/aggregator/striped_map.rs` — 64-stripe concurrent map using `parking_lot::Mutex` and `hashbrown` with borrowed lookups
+- Hashes metric name contents; compares namespace, name, kind, and actual tag pairs on hash matches
+- Generated recording compares borrowed tags on hits; low-level closure APIs materialize tags on every call
 - `src/aggregator/count.rs` — lock-free `AtomicI64` (swap-to-zero on flush)
-- `src/aggregator/gauge.rs` — lock-free `AtomicU64` storing f64 as bits (persists across flushes)
+- `src/aggregator/gauge.rs` — lock-free `AtomicU64` storing f64 as bits (consumed on flush)
 - `src/aggregator/sketch.rs` — UDD Sketch for approximate quantiles (from Timescale, Apache 2.0)
 - `src/aggregator/histogram.rs` — `parking_lot::Mutex<UDDSketch>` (swapped for a fresh sketch on flush)
 
@@ -65,6 +65,6 @@ Guidance for coding agents working in this repository.
 - Aliased tags use the alias identifier as both the struct field name and export key for that metric
 
 ### Flush Behavior
-- Counts and histograms are drained from the map on flush
-- Gauges persist across flushes
+- Counts, gauges, and histograms are drained from the map on flush
+- Gauges export the latest value recorded since the previous flush
 - Tags data is `Arc`-shared — flush does a cheap pointer bump, no string copies

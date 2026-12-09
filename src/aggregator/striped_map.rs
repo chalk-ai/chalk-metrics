@@ -17,17 +17,9 @@ const STRIPE_MASK: usize = 63;
 
 /// Tag data stored in the aggregation map, used by exporters during flush.
 /// Contains `(export_name, value)` pairs computed once on insertion.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagsData {
     pub pairs: Vec<(&'static str, std::borrow::Cow<'static, str>)>,
-}
-
-/// Key stored in the aggregation map.
-#[derive(Debug)]
-struct AggKey {
-    namespace: &'static [&'static str],
-    metric_name: &'static str,
-    tags_data: Arc<TagsData>,
 }
 
 /// Aggregation slot: one of count, gauge, or histogram.
@@ -45,43 +37,123 @@ enum MetricKind {
     Histogram,
 }
 
-/// Most series kept apart under one tag hash. Colliding tag sets take the next
-/// probe; if all are taken by other tag sets, a recording joins the last one.
-/// This bounds memory and lookup time (gauges persist forever) even if a
-/// `tags_match` were inconsistent with the stored tags.
-const MAX_COLLIDING_SERIES: u32 = 8;
-
-// Hashes choose buckets; equality includes the metric's namespace and kind.
-// tags_hash is the fingerprint supplied by the generated recording API, and
-// probe separates tag sets that share it (0 for the first).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Hashes choose buckets; equality compares the full series identity, including tags.
+#[derive(Debug, PartialEq, Eq)]
 struct SeriesKey {
     fingerprint: u64,
     namespace: &'static [&'static str],
     metric_name: &'static str,
     tags_hash: u64,
     kind: MetricKind,
-    probe: u32,
+    tags_data: Arc<TagsData>,
 }
 
 impl std::hash::Hash for SeriesKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         // HashMap still owns hashing, including rehashing during growth. Reuse
-        // the placement fingerprint (probes of one hash share a stripe), but
-        // compare full identity on collisions.
+        // the placement fingerprint, but compare full identity on collisions.
         state.write_u64(self.fingerprint);
     }
 }
 
-type Stripe = Mutex<HashMap<SeriesKey, (AggKey, AggSlot)>>;
+type TagPairs = Vec<(&'static str, std::borrow::Cow<'static, str>)>;
+type Stripe = Mutex<HashMap<SeriesKey, AggSlot>>;
+
+trait RecordTags {
+    fn matches(&self, pairs: &TagPairs) -> bool;
+    fn into_pairs(self) -> TagPairs;
+}
+
+impl RecordTags for TagPairs {
+    fn matches(&self, pairs: &TagPairs) -> bool {
+        self == pairs
+    }
+
+    fn into_pairs(self) -> TagPairs {
+        self
+    }
+}
+
+struct BorrowedTags<F, M> {
+    matches: F,
+    make: M,
+}
+
+impl<F, M> RecordTags for BorrowedTags<F, M>
+where
+    F: Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+    M: FnOnce() -> TagPairs,
+{
+    fn matches(&self, pairs: &TagPairs) -> bool {
+        (self.matches)(pairs)
+    }
+
+    fn into_pairs(self) -> TagPairs {
+        (self.make)()
+    }
+}
+
+// Lookup and stored keys hash the same placement fingerprint. A matching hash
+// only identifies candidates; equality always checks every exported tag pair.
+struct SeriesLookup<'a, T> {
+    fingerprint: u64,
+    namespace: &'static [&'static str],
+    metric_name: &'static str,
+    tags_hash: u64,
+    kind: MetricKind,
+    tags: &'a T,
+    collided: std::cell::Cell<bool>,
+}
+
+impl<T> std::hash::Hash for SeriesLookup<'_, T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.fingerprint);
+    }
+}
+
+impl<T: RecordTags> hashbrown::Equivalent<SeriesKey> for SeriesLookup<'_, T> {
+    fn equivalent(&self, key: &SeriesKey) -> bool {
+        self.fingerprint == key.fingerprint
+            && self.namespace == key.namespace
+            && self.metric_name == key.metric_name
+            && self.tags_hash == key.tags_hash
+            && self.kind == key.kind
+            && {
+                let matched = self.tags.matches(&key.tags_data.pairs);
+                if !matched {
+                    self.collided.set(true);
+                }
+                matched
+            }
+    }
+}
+
+impl SeriesKey {
+    fn new(
+        name: MetricName,
+        namespace: &'static [&'static str],
+        tags_hash: u64,
+        kind: MetricKind,
+        tags: TagPairs,
+    ) -> Self {
+        Self {
+            fingerprint: combine_hash(name.hash(), tags_hash),
+            namespace,
+            metric_name: name.as_str(),
+            tags_hash,
+            kind,
+            tags_data: Arc::new(TagsData { pairs: tags }),
+        }
+    }
+}
 
 pub struct StripedAggMap {
     stripes: Box<[Stripe]>,
     max_buckets: u64,
     initial_error: f64,
     aggregate_histograms: bool,
-    dropped_raw_samples: AtomicU64,
     tag_hash_collisions: AtomicU64,
+    dropped_raw_samples: AtomicU64,
     raw_sender: Option<tokio::sync::mpsc::Sender<RawDistributionPoint>>,
 }
 
@@ -99,8 +171,8 @@ impl StripedAggMap {
             max_buckets,
             initial_error,
             aggregate_histograms: raw_sender.is_none(),
-            dropped_raw_samples: AtomicU64::new(0),
             tag_hash_collisions: AtomicU64::new(0),
+            dropped_raw_samples: AtomicU64::new(0),
             raw_sender,
         }
     }
@@ -110,13 +182,15 @@ impl StripedAggMap {
         self
     }
 
+    /// Record a count, materializing tags on every call to compare full identity.
+    /// Macro-generated metrics use a borrowed comparison on cache hits instead.
     #[inline]
     pub fn record_count(
         &self,
         metric_name: &'static str,
         namespace: &'static [&'static str],
         tags_hash: u64,
-        make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
+        make_tags: impl FnOnce() -> TagPairs,
         delta: i64,
     ) {
         self.record_count_named(
@@ -124,7 +198,6 @@ impl StripedAggMap {
             namespace,
             tags_hash,
             make_tags,
-            |_| true,
             delta,
         );
     }
@@ -135,42 +208,80 @@ impl StripedAggMap {
         name: MetricName,
         namespace: &'static [&'static str],
         tags_hash: u64,
-        make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
-        tags_match: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+        make_tags: impl FnOnce() -> TagPairs,
+        delta: i64,
+    ) {
+        self.record_count_with_tags(name, namespace, tags_hash, make_tags(), delta);
+    }
+
+    #[inline]
+    pub(crate) fn record_count_matched(
+        &self,
+        name: MetricName,
+        namespace: &'static [&'static str],
+        tags_hash: u64,
+        matches: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+        make: impl FnOnce() -> TagPairs,
+        delta: i64,
+    ) {
+        self.record_count_with_tags(
+            name,
+            namespace,
+            tags_hash,
+            BorrowedTags { matches, make },
+            delta,
+        );
+    }
+
+    #[inline]
+    fn record_count_with_tags<T: RecordTags>(
+        &self,
+        name: MetricName,
+        namespace: &'static [&'static str],
+        tags_hash: u64,
+        tags: T,
         delta: i64,
     ) {
         let combined = combine_hash(name.hash(), tags_hash);
-        let metric_name = name.as_str();
-        let stripe_idx = combined as usize & STRIPE_MASK;
-        let mut guard = self.stripes[stripe_idx].lock();
-        let map = &mut *guard;
-        let key = SeriesKey {
+        let query = SeriesLookup {
             fingerprint: combined,
             namespace,
-            metric_name,
+            metric_name: name.as_str(),
             tags_hash,
             kind: MetricKind::Count,
-            probe: 0,
+            tags: &tags,
+            collided: std::cell::Cell::new(false),
         };
-        let series = match map.get(&key) {
-            Some(series) if tags_match(&series.0.tags_data.pairs) => series,
-            found => {
-                let colliding = found.is_some();
-                self.new_series(map, key, make_tags(), colliding)
-            }
+        let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
+        let found = guard.get_mut(&query);
+        self.count_collision(query.collided.get());
+        let slot = match found {
+            Some(slot) => slot,
+            None => self
+                .new_series(
+                    &mut guard,
+                    name,
+                    namespace,
+                    tags_hash,
+                    MetricKind::Count,
+                    tags.into_pairs(),
+                )
+                .into_mut(),
         };
-        if let AggSlot::Count(slot) = &series.1 {
+        if let AggSlot::Count(slot) = slot {
             slot.record(delta);
         }
     }
 
+    /// Record a gauge, materializing tags on every call to compare full identity.
+    /// Macro-generated metrics use a borrowed comparison on cache hits instead.
     #[inline]
     pub fn record_gauge(
         &self,
         metric_name: &'static str,
         namespace: &'static [&'static str],
         tags_hash: u64,
-        make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
+        make_tags: impl FnOnce() -> TagPairs,
         value: f64,
     ) {
         self.record_gauge_named(
@@ -178,7 +289,6 @@ impl StripedAggMap {
             namespace,
             tags_hash,
             make_tags,
-            |_| true,
             value,
         );
     }
@@ -189,42 +299,80 @@ impl StripedAggMap {
         name: MetricName,
         namespace: &'static [&'static str],
         tags_hash: u64,
-        make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
-        tags_match: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+        make_tags: impl FnOnce() -> TagPairs,
+        value: f64,
+    ) {
+        self.record_gauge_with_tags(name, namespace, tags_hash, make_tags(), value);
+    }
+
+    #[inline]
+    pub(crate) fn record_gauge_matched(
+        &self,
+        name: MetricName,
+        namespace: &'static [&'static str],
+        tags_hash: u64,
+        matches: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+        make: impl FnOnce() -> TagPairs,
+        value: f64,
+    ) {
+        self.record_gauge_with_tags(
+            name,
+            namespace,
+            tags_hash,
+            BorrowedTags { matches, make },
+            value,
+        );
+    }
+
+    #[inline]
+    fn record_gauge_with_tags<T: RecordTags>(
+        &self,
+        name: MetricName,
+        namespace: &'static [&'static str],
+        tags_hash: u64,
+        tags: T,
         value: f64,
     ) {
         let combined = combine_hash(name.hash(), tags_hash);
-        let metric_name = name.as_str();
-        let stripe_idx = combined as usize & STRIPE_MASK;
-        let mut guard = self.stripes[stripe_idx].lock();
-        let map = &mut *guard;
-        let key = SeriesKey {
+        let query = SeriesLookup {
             fingerprint: combined,
             namespace,
-            metric_name,
+            metric_name: name.as_str(),
             tags_hash,
             kind: MetricKind::Gauge,
-            probe: 0,
+            tags: &tags,
+            collided: std::cell::Cell::new(false),
         };
-        let series = match map.get(&key) {
-            Some(series) if tags_match(&series.0.tags_data.pairs) => series,
-            found => {
-                let colliding = found.is_some();
-                self.new_series(map, key, make_tags(), colliding)
-            }
+        let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
+        let found = guard.get_mut(&query);
+        self.count_collision(query.collided.get());
+        let slot = match found {
+            Some(slot) => slot,
+            None => self
+                .new_series(
+                    &mut guard,
+                    name,
+                    namespace,
+                    tags_hash,
+                    MetricKind::Gauge,
+                    tags.into_pairs(),
+                )
+                .into_mut(),
         };
-        if let AggSlot::Gauge(slot) = &series.1 {
+        if let AggSlot::Gauge(slot) = slot {
             slot.record(value);
         }
     }
 
+    /// Record a histogram, materializing tags on every call to compare full identity.
+    /// Macro-generated metrics use a borrowed comparison on cache hits instead.
     #[inline]
     pub fn record_histogram(
         &self,
         metric_name: &'static str,
         namespace: &'static [&'static str],
         tags_hash: u64,
-        make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
+        make_tags: impl FnOnce() -> TagPairs,
         value: f64,
     ) {
         self.record_histogram_named(
@@ -232,7 +380,6 @@ impl StripedAggMap {
             namespace,
             tags_hash,
             make_tags,
-            |_| true,
             value,
         );
     }
@@ -243,100 +390,128 @@ impl StripedAggMap {
         name: MetricName,
         namespace: &'static [&'static str],
         tags_hash: u64,
-        make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
-        tags_match: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+        make_tags: impl FnOnce() -> TagPairs,
         value: f64,
     ) {
+        self.record_histogram_with_tags(name, namespace, tags_hash, make_tags(), &[value]);
+    }
+
+    #[inline]
+    pub(crate) fn record_histogram_batch_matched(
+        &self,
+        name: MetricName,
+        namespace: &'static [&'static str],
+        tags_hash: u64,
+        matches: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+        make: impl FnOnce() -> TagPairs,
+        values: &[f64],
+    ) {
+        self.record_histogram_with_tags(
+            name,
+            namespace,
+            tags_hash,
+            BorrowedTags { matches, make },
+            values,
+        );
+    }
+
+    #[inline]
+    fn record_histogram_with_tags<T: RecordTags>(
+        &self,
+        name: MetricName,
+        namespace: &'static [&'static str],
+        tags_hash: u64,
+        tags: T,
+        values: &[f64],
+    ) {
+        let Some((&last, rest)) = values.split_last() else {
+            return;
+        };
         let combined = combine_hash(name.hash(), tags_hash);
-        let metric_name = name.as_str();
-        let stripe_idx = combined as usize & STRIPE_MASK;
-        let mut guard = self.stripes[stripe_idx].lock();
-        let map = &mut *guard;
-        let key = SeriesKey {
+        let query = SeriesLookup {
             fingerprint: combined,
             namespace,
-            metric_name,
+            metric_name: name.as_str(),
             tags_hash,
             kind: MetricKind::Histogram,
-            probe: 0,
+            tags: &tags,
+            collided: std::cell::Cell::new(false),
         };
-        let series = match map.get(&key) {
-            Some(series) if tags_match(&series.0.tags_data.pairs) => series,
-            found => {
-                let colliding = found.is_some();
-                self.new_series(map, key, make_tags(), colliding)
+        let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
+        let found = guard.get_key_value_mut(&query);
+        self.count_collision(query.collided.get());
+        let (slot, raw_tags) = match found {
+            Some((key, slot)) => (
+                slot,
+                self.raw_sender.as_ref().map(|_| Arc::clone(&key.tags_data)),
+            ),
+            None => {
+                let entry = self.new_series(
+                    &mut guard,
+                    name,
+                    namespace,
+                    tags_hash,
+                    MetricKind::Histogram,
+                    tags.into_pairs(),
+                );
+                let raw_tags = self
+                    .raw_sender
+                    .as_ref()
+                    .map(|_| Arc::clone(&entry.key().tags_data));
+                (entry.into_mut(), raw_tags)
             }
         };
-        let (stored, slot) = series;
         if let AggSlot::Histogram(slot) = slot {
-            slot.record(value);
+            slot.record_batch(values);
         }
-        let tags = self
-            .raw_sender
-            .as_ref()
-            .map(|_| Arc::clone(&stored.tags_data));
         drop(guard);
-        if let (Some(sender), Some(tags)) = (&self.raw_sender, tags)
-            && sender
-                .try_send(RawDistributionPoint {
-                    namespace,
-                    metric_name,
-                    tags,
-                    value,
-                })
-                .is_err()
-        {
-            self.dropped_raw_samples.fetch_add(1, Ordering::Relaxed);
+        if let (Some(sender), Some(tags)) = (&self.raw_sender, raw_tags) {
+            let send = |value, tags| {
+                if sender
+                    .try_send(RawDistributionPoint {
+                        namespace,
+                        metric_name: name.as_str(),
+                        tags,
+                        value,
+                    })
+                    .is_err()
+                {
+                    self.dropped_raw_samples.fetch_add(1, Ordering::Relaxed);
+                }
+            };
+            for &value in rest {
+                send(value, Arc::clone(&tags));
+            }
+            send(last, tags);
         }
     }
 
-    /// Finds or creates the series of `key` when probe 0 is not a hit: it is
-    /// either vacant or (`colliding`) holds a different tag set, a tag-hash
-    /// collision. A collision is counted once and the search moves on to the
-    /// next probes; if all `MAX_COLLIDING_SERIES` probes hold other tag sets, the
-    /// last one is returned. `pairs` are the caller's tags: a new series needs
-    /// them anyway, and a recording into an existing colliding series builds
-    /// them each time. Not generic, so it is compiled once rather than once per
-    /// metric, which keeps series creation out of the generated recording code.
     #[inline(never)]
     fn new_series<'a>(
         &self,
-        map: &'a mut HashMap<SeriesKey, (AggKey, AggSlot)>,
-        mut key: SeriesKey,
-        pairs: Vec<(&'static str, std::borrow::Cow<'static, str>)>,
-        colliding: bool,
-    ) -> &'a (AggKey, AggSlot) {
-        if colliding {
-            self.tag_hash_collisions.fetch_add(1, Ordering::Relaxed);
-            for probe in 1..MAX_COLLIDING_SERIES {
-                key.probe = probe;
-                match map.get(&key) {
-                    Some((stored, _))
-                        if probe + 1 < MAX_COLLIDING_SERIES && stored.tags_data.pairs != pairs => {}
-                    _ => break,
-                }
-            }
-        }
-        map.entry(key).or_insert_with(|| {
-            (
-                AggKey {
-                    namespace: key.namespace,
-                    metric_name: key.metric_name,
-                    tags_data: Arc::new(TagsData { pairs }),
-                },
-                self.new_slot(key.kind),
-            )
-        })
-    }
-
-    fn new_slot(&self, kind: MetricKind) -> AggSlot {
-        match kind {
+        map: &'a mut HashMap<SeriesKey, AggSlot>,
+        name: MetricName,
+        namespace: &'static [&'static str],
+        tags_hash: u64,
+        kind: MetricKind,
+        tags: TagPairs,
+    ) -> hashbrown::hash_map::OccupiedEntry<'a, SeriesKey, AggSlot> {
+        let key = SeriesKey::new(name, namespace, tags_hash, kind, tags);
+        let slot = match kind {
             MetricKind::Count => AggSlot::Count(CountSlot::new()),
             MetricKind::Gauge => AggSlot::Gauge(GaugeSlot::new()),
             MetricKind::Histogram if self.aggregate_histograms => {
                 AggSlot::Histogram(HistogramSlot::new(self.max_buckets, self.initial_error))
             }
             MetricKind::Histogram => AggSlot::RawDistribution,
+        };
+        map.entry(key).or_insert_entry(slot)
+    }
+
+    #[inline]
+    fn count_collision(&self, collided: bool) {
+        if collided {
+            self.tag_hash_collisions.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -353,7 +528,7 @@ impl StripedAggMap {
 
         for stripe in self.stripes.iter() {
             let mut guard = stripe.lock();
-            guard.retain(|_combined, (key, slot)| match slot {
+            guard.retain(|key, slot| match slot {
                 AggSlot::RawDistribution => false,
                 AggSlot::Count(count_slot) => {
                     let value = count_slot.flush();
@@ -374,7 +549,9 @@ impl StripedAggMap {
                             value: FlushedValue::Gauge(value),
                         });
                     }
-                    true
+                    // Records hold this stripe lock too, so removing the slot
+                    // cannot discard a write made after this flush.
+                    false
                 }
                 AggSlot::Histogram(hist_slot) => {
                     let sketch = hist_slot.flush();
@@ -395,7 +572,7 @@ impl StripedAggMap {
     }
 }
 
-/// Placement hint only: full series identity is compared by HashMap::entry.
+/// Placement hint only: lookup compares the full series identity, including tags.
 /// Equal metric names must select the same stripe even at different addresses.
 #[inline]
 fn combine_hash(name_hash: u64, tags_hash: u64) -> u64 {
@@ -448,7 +625,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(map.flush().len(), if kind == 1 { 512 } else { 0 });
+        assert!(map.flush().is_empty());
         for series in 0..512 {
             record_growth(&map, kind, series, 7.0);
         }
@@ -478,6 +655,175 @@ mod tests {
         assert_eq!(map.flush().len(), 2);
     }
 
+    // CHA-12487: a tag hash selects a bucket, not a series identity. Force
+    // collisions rather than depending on the probability of a natural one.
+    // Nine series also catches implementations that merge an overflow bucket
+    // after allowing a small fixed number of collisions.
+    fn check_colliding_tag_hashes(kind: u8) {
+        let map = make_map();
+        for round in [1, 10] {
+            for series in 0..9 {
+                let tags = || vec![("tenant", series.to_string().into())];
+                let value = (series + 1) * round;
+                match kind {
+                    0 => map.record_count("poll_result", &["bloom_filters"], 42, tags, value),
+                    1 => {
+                        map.record_gauge("poll_result", &["bloom_filters"], 42, tags, value as f64)
+                    }
+                    _ => map.record_histogram(
+                        "poll_result",
+                        &["bloom_filters"],
+                        42,
+                        tags,
+                        value as f64,
+                    ),
+                }
+            }
+        }
+
+        assert!(map.tag_hash_collisions() >= 8);
+        let mut metrics = map.flush();
+        assert_eq!(
+            metrics.len(),
+            9,
+            "each colliding tag set needs its own series"
+        );
+        metrics.sort_by(|a, b| a.tags.pairs.cmp(&b.tags.pairs));
+        for (series, metric) in metrics.iter().enumerate() {
+            assert_eq!(metric.namespace, &["bloom_filters"]);
+            assert_eq!(
+                metric.tags.pairs,
+                vec![("tenant", series.to_string().into())]
+            );
+            let value = (series + 1) as f64;
+            match &metric.value {
+                FlushedValue::Count(count) => assert_eq!(*count, (value * 11.0) as i64),
+                FlushedValue::Gauge(gauge) => assert_eq!(*gauge, value * 10.0),
+                FlushedValue::Histogram(sketch) => {
+                    assert_eq!(sketch.count(), 2);
+                    assert_eq!(sketch.sum(), value * 11.0);
+                    assert_eq!(sketch.min(), value);
+                    assert_eq!(sketch.max(), value * 10.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colliding_tag_hashes_preserve_counts() {
+        check_colliding_tag_hashes(0);
+    }
+
+    #[test]
+    fn colliding_tag_hashes_preserve_gauges() {
+        check_colliding_tag_hashes(1);
+    }
+
+    #[test]
+    fn colliding_tag_hashes_preserve_histogram_samples() {
+        check_colliding_tag_hashes(2);
+    }
+
+    #[test]
+    fn batch_overflow_counts_each_dropped_point_and_keeps_the_full_sketch() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let map = StripedAggMap::new(200, 0.001, Some(sender)).with_histogram_aggregation(true);
+        map.record_histogram_batch_matched(
+            MetricName::new("latency"),
+            &[],
+            42,
+            |_| false,
+            Vec::new,
+            &[2.0, 1.0, 5.0, 3.0],
+        );
+        assert_eq!(receiver.try_recv().unwrap().value, 2.0);
+        assert_eq!(receiver.try_recv().unwrap().value, 1.0);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(map.dropped_raw_samples(), 2);
+        let flushed = map.flush();
+        let FlushedValue::Histogram(sketch) = &flushed[0].value else {
+            panic!("expected a histogram");
+        };
+        assert_eq!(sketch.count(), 4);
+        assert_eq!(sketch.sum(), 11.0);
+    }
+
+    #[test]
+    fn colliding_tag_hashes_preserve_raw_distribution_tags() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
+        let map = StripedAggMap::new(200, 0.001, Some(sender));
+        for series in 0..9 {
+            for round in [1, 10] {
+                map.record_histogram(
+                    "latency",
+                    &["bloom_filters"],
+                    42,
+                    || vec![("tenant", series.to_string().into())],
+                    ((series + 1) * round) as f64,
+                );
+            }
+        }
+
+        for series in 0..9 {
+            for round in [1, 10] {
+                let point = receiver.try_recv().expect("every observation is delivered");
+                assert_eq!(
+                    point.tags.pairs,
+                    vec![("tenant", series.to_string().into())]
+                );
+                assert_eq!(point.value, ((series + 1) * round) as f64);
+            }
+        }
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(map.dropped_raw_samples(), 0);
+        assert!(map.flush().is_empty());
+    }
+
+    #[test]
+    fn borrowed_matches_keep_cached_tags_without_merging_collisions() {
+        let map = make_map();
+        for series in 0..9 {
+            let tenant = series.to_string();
+            let matches = |pairs: &[(&'static str, std::borrow::Cow<'static, str>)]| {
+                pairs.len() == 1 && pairs[0].0 == "tenant" && pairs[0].1 == tenant
+            };
+            let make = || vec![("tenant", tenant.clone().into())];
+            map.record_count_matched(MetricName::new("count"), &[], 42, matches, make, 1);
+            map.record_gauge_matched(MetricName::new("gauge"), &[], 42, matches, make, 1.0);
+            map.record_histogram_batch_matched(
+                MetricName::new("histogram"),
+                &[],
+                42,
+                matches,
+                make,
+                &[1.0],
+            );
+            let cached = || panic!("borrowed matching does not rebuild cached tags");
+            map.record_count_matched(MetricName::new("count"), &[], 42, matches, cached, 2);
+            map.record_gauge_matched(MetricName::new("gauge"), &[], 42, matches, cached, 2.0);
+            map.record_histogram_batch_matched(
+                MetricName::new("histogram"),
+                &[],
+                42,
+                matches,
+                cached,
+                &[2.0],
+            );
+        }
+        let flushed = map.flush();
+        assert_eq!(flushed.len(), 27);
+        for metric in flushed {
+            match metric.value {
+                FlushedValue::Count(value) => assert_eq!(value, 3),
+                FlushedValue::Gauge(value) => assert_eq!(value, 2.0),
+                FlushedValue::Histogram(sketch) => {
+                    assert_eq!(sketch.count(), 2);
+                    assert_eq!(sketch.sum(), 3.0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn metric_names_compare_by_content() {
         let map = make_map();
@@ -485,7 +831,7 @@ mod tests {
         let second = Box::leak(String::from("same_name").into_boxed_str());
         assert_ne!(first.as_ptr(), second.as_ptr());
         map.record_count(first, &[], 42, Vec::new, 1);
-        map.record_count(second, &[], 42, || panic!("tags already cached"), 99);
+        map.record_count(second, &[], 42, Vec::new, 99);
         let flushed = map.flush();
         assert_eq!(flushed.len(), 1);
         assert!(matches!(flushed[0].value, FlushedValue::Count(100)));
@@ -498,13 +844,13 @@ mod tests {
         let other_name = Box::leak(String::from("growth").into_boxed_str());
         assert_ne!(NAME.as_str().as_ptr(), other_name.as_ptr());
         for series in 0..512 {
-            map.record_count_named(NAME, &[], series * 64, Vec::new, |_| true, 1);
-            map.record_gauge_named(NAME, &[], series * 64, Vec::new, |_| true, 1.0);
-            map.record_histogram_named(NAME, &[], series * 64, Vec::new, |_| true, 1.0);
+            map.record_count_named(NAME, &[], series * 64, Vec::new, 1);
+            map.record_gauge_named(NAME, &[], series * 64, Vec::new, 1.0);
+            map.record_histogram_named(NAME, &[], series * 64, Vec::new, 1.0);
         }
         assert!(map.stripes.iter().any(|stripe| stripe.lock().len() == 1536));
         for series in 0..512 {
-            let cached = || panic!("precomputed and runtime names must share cached tags");
+            let cached = Vec::new;
             map.record_count(other_name, &[], series * 64, cached, 99);
             map.record_gauge(other_name, &[], series * 64, cached, 99.0);
             map.record_histogram(other_name, &[], series * 64, cached, 99.0);
@@ -554,7 +900,7 @@ mod tests {
     fn test_insert_and_record_count() {
         let map = make_map();
         map.record_count("test_count", &[], 123, || vec![("k", "v".into())], 5);
-        map.record_count("test_count", &[], 123, || panic!("should not call"), 3);
+        map.record_count("test_count", &[], 123, || vec![("k", "v".into())], 3);
 
         let flushed = map.flush();
         assert_eq!(flushed.len(), 1);
@@ -580,7 +926,7 @@ mod tests {
     fn test_insert_and_record_gauge() {
         let map = make_map();
         map.record_gauge("test_gauge", &[], 456, Vec::new, 10.0);
-        map.record_gauge("test_gauge", &[], 456, || panic!("should not call"), 20.0);
+        map.record_gauge("test_gauge", &[], 456, Vec::new, 20.0);
 
         let flushed = map.flush();
         assert_eq!(flushed.len(), 1);
@@ -594,7 +940,7 @@ mod tests {
     fn test_insert_and_record_histogram() {
         let map = make_map();
         map.record_histogram("test_hist", &[], 789, Vec::new, 42.0);
-        map.record_histogram("test_hist", &[], 789, || panic!("should not call"), 43.0);
+        map.record_histogram("test_hist", &[], 789, Vec::new, 43.0);
 
         let flushed = map.flush();
         assert_eq!(flushed.len(), 1);
@@ -621,11 +967,55 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_retains_gauge_entries() {
+    fn cha_12486_gauge_is_emitted_only_after_a_new_record() {
         let map = make_map();
-        map.record_gauge("g", &[], 100, Vec::new, 42.0);
-        assert_eq!(map.flush().len(), 1);
-        assert_eq!(map.flush().len(), 1);
+        map.record_gauge(
+            "served_staleness_seconds",
+            &["bloom_filters"],
+            100,
+            Vec::new,
+            49336.0,
+        );
+        let first = map.flush();
+        assert_eq!(first.len(), 1);
+        assert!(matches!(first[0].value, FlushedValue::Gauge(49336.0)));
+        assert!(map.flush().is_empty(), "a stopped gauge must not look live");
+        assert!(map.flush().is_empty());
+
+        map.record_gauge(
+            "served_staleness_seconds",
+            &["bloom_filters"],
+            100,
+            Vec::new,
+            90.0,
+        );
+        let updated = map.flush();
+        assert_eq!(updated.len(), 1);
+        assert!(matches!(updated[0].value, FlushedValue::Gauge(90.0)));
+        assert!(map.flush().is_empty());
+    }
+
+    #[test]
+    fn cha_12486_one_shot_gauge_tags_do_not_accumulate() {
+        let map = make_map();
+        for epoch in 0..4 {
+            for series in 0..128 {
+                let id = epoch * 128 + series;
+                map.record_gauge(
+                    "served_staleness_seconds",
+                    &["bloom_filters"],
+                    id,
+                    || vec![("feature_namespace", format!("once_{id}").into())],
+                    49336.0,
+                );
+            }
+            assert_eq!(map.flush().len(), 128, "export only this interval's writes");
+            assert!(map.flush().is_empty());
+            assert!(
+                map.stripes.iter().all(|stripe| stripe.lock().is_empty()),
+                "idle gauge entries must be reclaimed as tag values churn"
+            );
+        }
     }
 
     #[test]
@@ -635,7 +1025,7 @@ mod tests {
 
         // Raw-only entries cache tags but do not allocate histogram sketches.
         map.record_histogram("test_hist", &[], 789, || vec![("k", "v".into())], 1.0);
-        map.record_histogram("test_hist", &[], 789, || panic!("tags cached"), 2.0);
+        map.record_histogram("test_hist", &[], 789, || vec![("k", "v".into())], 2.0);
 
         // The sketch is bypassed entirely in passthrough mode, so flush() has nothing to emit.
         let flushed = map.flush();
@@ -685,262 +1075,5 @@ mod tests {
             FlushedValue::Count(v) => assert_eq!(*v, 8000),
             _ => panic!("expected count"),
         }
-    }
-
-    type Pairs = Vec<(&'static str, std::borrow::Cow<'static, str>)>;
-
-    const COLLIDE: MetricName = MetricName::new("collide");
-
-    /// Tags of the test series `v`: one pair, `k = v`.
-    fn tags_of(v: &'static str) -> impl Fn() -> Pairs + Copy {
-        move || vec![("k", v.into())]
-    }
-
-    /// A real comparison of stored tags with the series `v`.
-    fn matches(
-        v: &'static str,
-    ) -> impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool + Copy {
-        move |pairs| pairs.len() == 1 && pairs[0].0 == "k" && pairs[0].1 == v
-    }
-
-    fn rec_count(map: &StripedAggMap, v: &'static str, delta: i64) {
-        map.record_count_named(COLLIDE, &[], 7, tags_of(v), matches(v), delta);
-    }
-
-    fn rec_gauge(map: &StripedAggMap, v: &'static str, value: f64) {
-        map.record_gauge_named(COLLIDE, &[], 7, tags_of(v), matches(v), value);
-    }
-
-    fn rec_hist(map: &StripedAggMap, v: &'static str, value: f64) {
-        map.record_histogram_named(COLLIDE, &[], 7, tags_of(v), matches(v), value);
-    }
-
-    /// Flushed series as `(tag value, kind) -> value` (histograms: sum).
-    fn flushed_series(
-        map: &StripedAggMap,
-    ) -> std::collections::BTreeMap<(String, &'static str), f64> {
-        let mut out = std::collections::BTreeMap::new();
-        for metric in map.flush() {
-            assert_eq!(metric.tags.pairs.len(), 1);
-            let tag = metric.tags.pairs[0].1.to_string();
-            let (kind, value) = match metric.value {
-                FlushedValue::Count(v) => ("count", v as f64),
-                FlushedValue::Gauge(v) => ("gauge", v),
-                FlushedValue::Histogram(sketch) => ("hist", sketch.sum()),
-            };
-            assert!(out.insert((tag, kind), value).is_none(), "duplicate series");
-        }
-        out
-    }
-
-    fn series_of(
-        map: &std::collections::BTreeMap<(String, &'static str), f64>,
-        tag: &str,
-        kind: &'static str,
-    ) -> f64 {
-        *map.get(&(tag.to_owned(), kind))
-            .unwrap_or_else(|| panic!("no {kind} series {tag}"))
-    }
-
-    #[test]
-    fn colliding_tag_sets_are_separate_series() {
-        let map = make_map();
-        rec_count(&map, "a", 1);
-        rec_count(&map, "b", 10);
-        rec_gauge(&map, "a", 1.5);
-        rec_gauge(&map, "b", 2.5);
-        rec_hist(&map, "a", 3.0);
-        rec_hist(&map, "b", 4.0);
-        rec_hist(&map, "b", 5.0);
-
-        let flushed = flushed_series(&map);
-        assert_eq!(flushed.len(), 6);
-        assert_eq!(series_of(&flushed, "a", "count"), 1.0);
-        assert_eq!(series_of(&flushed, "b", "count"), 10.0);
-        assert_eq!(series_of(&flushed, "a", "gauge"), 1.5);
-        assert_eq!(series_of(&flushed, "b", "gauge"), 2.5);
-        assert_eq!(series_of(&flushed, "a", "hist"), 3.0);
-        assert_eq!(series_of(&flushed, "b", "hist"), 9.0);
-    }
-
-    #[test]
-    fn colliding_tag_sets_send_their_own_tags_in_raw_mode() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let map = StripedAggMap::new(200, 0.001, Some(tx));
-        rec_hist(&map, "a", 1.0);
-        rec_hist(&map, "b", 2.0);
-        rec_hist(&map, "a", 3.0);
-        rec_hist(&map, "b", 4.0);
-
-        let mut got = Vec::new();
-        while let Ok(point) = rx.try_recv() {
-            assert_eq!(point.tags.pairs.len(), 1);
-            got.push((point.tags.pairs[0].1.to_string(), point.value));
-        }
-        let expected: Vec<_> = [("a", 1.0), ("b", 2.0), ("a", 3.0), ("b", 4.0)]
-            .into_iter()
-            .map(|(tag, value)| (tag.to_owned(), value))
-            .collect();
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn interleaved_colliding_recordings_keep_exact_totals() {
-        let map = make_map();
-        rec_count(&map, "a", 1);
-        rec_count(&map, "b", 10);
-        rec_count(&map, "a", 2);
-        rec_count(&map, "b", 20);
-        let flushed = flushed_series(&map);
-        assert_eq!(flushed.len(), 2);
-        assert_eq!(series_of(&flushed, "a", "count"), 3.0);
-        assert_eq!(series_of(&flushed, "b", "count"), 30.0);
-    }
-
-    #[test]
-    fn colliding_series_are_correct_after_a_flush_in_either_order() {
-        let map = make_map();
-        rec_count(&map, "a", 1);
-        rec_count(&map, "b", 10);
-        assert_eq!(map.flush().len(), 2);
-
-        rec_count(&map, "b", 20);
-        rec_count(&map, "a", 2);
-        let flushed = flushed_series(&map);
-        assert_eq!(flushed.len(), 2);
-        assert_eq!(series_of(&flushed, "a", "count"), 2.0);
-        assert_eq!(series_of(&flushed, "b", "count"), 20.0);
-    }
-
-    #[test]
-    fn colliding_gauges_persist_as_two_series() {
-        let map = make_map();
-        rec_gauge(&map, "a", 1.5);
-        rec_gauge(&map, "b", 2.5);
-        for _ in 0..2 {
-            let flushed = flushed_series(&map);
-            assert_eq!(flushed.len(), 2);
-            assert_eq!(series_of(&flushed, "a", "gauge"), 1.5);
-            assert_eq!(series_of(&flushed, "b", "gauge"), 2.5);
-        }
-    }
-
-    #[test]
-    fn three_tag_sets_under_one_hash_are_three_series() {
-        let map = make_map();
-        for (tag, delta) in [("a", 1), ("b", 2), ("c", 3), ("a", 10), ("c", 30)] {
-            rec_count(&map, tag, delta);
-        }
-        let flushed = flushed_series(&map);
-        assert_eq!(flushed.len(), 3);
-        assert_eq!(series_of(&flushed, "a", "count"), 11.0);
-        assert_eq!(series_of(&flushed, "b", "count"), 2.0);
-        assert_eq!(series_of(&flushed, "c", "count"), 33.0);
-    }
-
-    #[test]
-    fn colliding_series_are_bounded_and_nothing_is_lost() {
-        const TAGS: [&str; 10] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9"];
-        let map = make_map();
-        for tag in TAGS {
-            rec_count(&map, tag, 1);
-            rec_gauge(&map, tag, 1.0);
-        }
-        let flushed = flushed_series(&map);
-        assert_eq!(flushed.len(), 16, "eight count and eight gauge series");
-        for tag in &TAGS[..7] {
-            assert_eq!(series_of(&flushed, tag, "count"), 1.0);
-        }
-        // t8 and t9 share the last series with t7.
-        assert_eq!(series_of(&flushed, "t7", "count"), 3.0);
-        let total: f64 = flushed
-            .iter()
-            .filter(|((_, kind), _)| *kind == "count")
-            .map(|(_, value)| value)
-            .sum();
-        assert_eq!(total, 10.0);
-        assert!(!flushed.contains_key(&("t8".to_owned(), "count")));
-        assert!(!flushed.contains_key(&("t9".to_owned(), "count")));
-    }
-
-    #[test]
-    fn collision_counter_counts_recordings_that_step_past_another_tag_set() {
-        let map = make_map();
-        rec_count(&map, "a", 1);
-        rec_count(&map, "a", 1);
-        rec_gauge(&map, "a", 1.0);
-        rec_hist(&map, "a", 1.0);
-        assert_eq!(map.tag_hash_collisions(), 0, "nothing collides");
-
-        rec_count(&map, "b", 1);
-        assert_eq!(map.tag_hash_collisions(), 1);
-        rec_count(&map, "b", 1);
-        assert_eq!(map.tag_hash_collisions(), 2);
-        rec_count(&map, "a", 1);
-        assert_eq!(map.tag_hash_collisions(), 2, "first series is not a step");
-
-        rec_count(&map, "c", 1);
-        assert_eq!(
-            map.tag_hash_collisions(),
-            3,
-            "one per recording, not per step"
-        );
-    }
-
-    #[test]
-    fn concurrent_recordings_of_colliding_tag_sets_are_exact() {
-        let map = Arc::new(make_map());
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let map = Arc::clone(&map);
-                std::thread::spawn(move || {
-                    for _ in 0..1000 {
-                        rec_count(&map, "a", 1);
-                        rec_count(&map, "b", 2);
-                    }
-                })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        let flushed = flushed_series(&map);
-        assert_eq!(flushed.len(), 2);
-        assert_eq!(series_of(&flushed, "a", "count"), 4000.0);
-        assert_eq!(series_of(&flushed, "b", "count"), 8000.0);
-    }
-
-    #[test]
-    fn a_new_series_is_not_compared_and_a_hit_is_compared_once() {
-        let map = make_map();
-        let calls = std::cell::Cell::new(0u32);
-        let counted = |pairs: &[(&'static str, std::borrow::Cow<'static, str>)]| {
-            calls.set(calls.get() + 1);
-            matches("a")(pairs)
-        };
-        map.record_count_named(COLLIDE, &[], 7, tags_of("a"), counted, 1);
-        map.record_gauge_named(COLLIDE, &[], 7, tags_of("a"), counted, 1.0);
-        map.record_histogram_named(COLLIDE, &[], 7, tags_of("a"), counted, 1.0);
-        assert_eq!(calls.get(), 0, "a new series is not compared");
-
-        map.record_count_named(COLLIDE, &[], 7, tags_of("a"), counted, 1);
-        map.record_gauge_named(COLLIDE, &[], 7, tags_of("a"), counted, 1.0);
-        map.record_histogram_named(COLLIDE, &[], 7, tags_of("a"), counted, 1.0);
-        assert_eq!(calls.get(), 3, "a hit is compared once");
-        assert_eq!(map.tag_hash_collisions(), 0);
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn series_key_stays_56_bytes() {
-        assert_eq!(std::mem::size_of::<SeriesKey>(), 56);
-    }
-
-    #[test]
-    fn public_recording_functions_never_report_collisions() {
-        let map = make_map();
-        map.record_count("c", &[], 1, || vec![("k", "a".into())], 1);
-        map.record_count("c", &[], 1, || vec![("k", "b".into())], 1);
-        assert_eq!(map.tag_hash_collisions(), 0);
     }
 }
