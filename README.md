@@ -114,11 +114,12 @@ fn main() {
         status: Status::Failure,
     }.record_value(5);
 
-    // Histogram — f64 value
-    HttpRequestLatency {
+    let latency = HttpRequestLatency {
         endpoint: Endpoint::from("/api"),
         status: Status::Success,
-    }.record(0.042);
+    };
+    latency.record(0.042);
+    latency.batch_record([0.010, 0.025, 0.018]);
 
     // Gauge — f64 value (top-level, no namespace)
     Uptime {}.record(42.0);
@@ -257,19 +258,20 @@ Endpoint("/api")
 
 Metric classes accept the generated tag objects and retain their Rust recording
 API. Count metrics expose `record()` and `record_value(value)`; gauges and
-histograms expose `record(value)`:
+histograms expose `record(value)`. Histograms also accept a sequence of observations
+with the same tags through `batch_record(values)`.
 
 ```python
 RequestCount(status=Status.Success, endpoint=Endpoint("/api")).record()
-RequestDurationMs(status=Status.Success, endpoint=Endpoint("/api")).record(5.0)
+RequestDurationMs(status=Status.Success, endpoint=Endpoint("/api")).batch_record([5.0, 8.0])
 ```
 
 A binding module still registers the generated classes with Python. That
 registration is handled by the metric-binding layer.
 
-Generated metric structs expose `NAME`, `namespace()`, `export_pairs()`, and type-specific recording methods. Count metrics support `.record()` and `.record_value(i64)`. Gauge and histogram metrics support `.record(f64)`.
+Generated metric structs expose `NAME`, `namespace()`, `export_pairs()`, and type-specific recording methods. Count metrics support `.record()` and `.record_value(i64)`. Gauge and histogram metrics support `.record(f64)`. Histograms also accept arrays, slices, and vectors of `f64` via `.batch_record(values)`. A nonempty batch shares one tag hash and series lookup across all observations. An empty batch does nothing.
 
-Every metric with at least one tag also gets a borrowed struct named `<Metric>Ref<'a>` with the same field names, order, aliases, and visibility. String tags are `&'a str`, enum tags are the enum itself, and optional tags are `Option<..>` of those. It is `Copy` and has the same `record` / `record_value` methods. `metric.borrowed()` returns the `Ref` view of an owned struct. An owned struct and a `Ref` struct with equal values record into one series (their tag hashes are identical). Metrics without tags have no `Ref` struct.
+Every metric with at least one tag also gets a borrowed struct named `<Metric>Ref<'a>` with the same field names, order, aliases, and visibility. String tags are `&'a str`, enum tags are the enum itself, and optional tags are `Option<..>` of those. It is `Copy` and has the same recording methods, including `batch_record` for histograms. `metric.borrowed()` returns the `Ref` view of an owned struct. An owned struct and a `Ref` struct with equal values record into one series (their tag hashes are identical). Metrics without tags have no `Ref` struct.
 
 ```rust
 HttpRequestCountRef { endpoint: "/api", status: Status::Success }.record();
@@ -305,7 +307,7 @@ The text is a snapshot of the last flush, not a scrape-ready exposition:
 
 - Counters are per-flush deltas, not cumulative totals.
 - A series is absent from the text when it was not recorded in the last
-  interval (gauges persist, so they stay until overwritten).
+  interval.
 - `# HELP` and `# TYPE` lines repeat for every series, so metrics with several
   tag combinations produce duplicate metadata lines.
 
@@ -433,7 +435,7 @@ map, so the first record of a series after a flush rebuilds its cached tags.
 `retain_idle_series(n)` with `n > 0` keeps a series, tags included, until it
 has gone `n` consecutive flushes without a record. Retained series that were not
 recorded since the previous flush export nothing; a count recorded to a net zero
-still exports `0`. Gauges always persist. Idle series cost memory until they are
+still exports `0`. Gauges are removed at every flush. Idle series cost memory until they are
 evicted, so keep `n` small when tag cardinality is high.
 
 `initial_error` is the relative error a histogram starts with, not a bound that
@@ -446,7 +448,10 @@ interval.
 ### Flush latency, overflow, and shutdown
 
 Counters, gauges, and sketches are exported on `flush_interval` (default 10
-seconds). Original observations use a separate `raw_sample_flush_interval`
+seconds). A gauge exports the latest value recorded since the previous flush;
+without a new record, it stops exporting and its cached series is removed.
+Record gauges each interval while their values remain current.
+Original observations use a separate `raw_sample_flush_interval`
 (default 100 milliseconds, must be positive). Raw observations are exported
 one raw flush interval after the previous export, or sooner once the queue is a
 quarter full (checked ten times per interval, but no more often than once per
@@ -476,14 +481,11 @@ the exporter to the client: the returned `StatsdDropCounters` reports
 for exceeding `max_buffer_size` (counted in lines and bytes only). Datagrams are
 sent while later lines are still being formatted, which keeps bursts small.
 
-A series is identified by its metric, namespace and a 64-bit hash of its tag
-values. When a macro-generated metric hits an existing series, its tag keys and
-values are compared with the stored ones; a mismatch (a hash collision) is
-counted by `chalk_metrics::client::tag_hash_collisions()` and the value is still
-added to the existing series, so a non-zero count means two series were merged.
-The string recording functions (`client::record_count` and friends, and a local
-`MetricsClient`) take the hash from the caller and are not checked, so
-`MetricsClient::tag_hash_collisions()` stays zero for them.
+The aggregation map compares the metric name, namespace, kind, tag hash and
+exported tag pairs. Tag sets that share a hash keep separate series.
+`chalk_metrics::client::tag_hash_collisions()` counts lookups on the global
+client that encountered another tag set with the same metric identity and hash.
+`MetricsClient::tag_hash_collisions()` reports this count for a local client.
 
 UDP accepts IPv4, bracketed IPv6, and hostnames with ports. Dual-stack hostnames
 prefer IPv4, preserving `localhost` delivery to IPv4-only agents. Explicit IPv6
@@ -507,6 +509,12 @@ worker; it is idempotent and blocks on exporter completion. Do not call it from
 an exporter callback. Local clients require explicit shutdown. The global client
 also registers an `atexit` handler, but abrupt termination, signals, and process
 aborts can bypass it. Recording after shutdown is unsupported.
+
+Series identity includes the namespace, metric name, kind, and exported tag
+pairs. Hash collisions do not merge distinct tag sets. Generated metrics compare
+tag values without allocating on cache hits. The low-level `client::record_*`
+closure APIs evaluate `make_tags` on every initialized recording call so they
+can compare the full tag set; prefer generated metrics on hot paths.
 
 Tenant identity, required service tags, and service-specific tag validation
 remain the consumer's responsibility; the shared client does not infer them.

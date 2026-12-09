@@ -21,10 +21,13 @@ impl HistogramSlot {
         }
     }
 
-    /// Record a value into the histogram.
+    /// Record a slice of observations under one sketch lock.
     #[inline]
-    pub fn record(&self, value: f64) {
-        self.sketch.lock().add_value(value);
+    pub fn record_batch(&self, values: &[f64]) {
+        let mut sketch = self.sketch.lock();
+        for &value in values {
+            sketch.add_value(value);
+        }
     }
 
     /// Flush the histogram: take the current sketch and leave a fresh one in
@@ -53,9 +56,7 @@ mod tests {
     #[test]
     fn test_record_and_flush() {
         let slot = HistogramSlot::default();
-        slot.record(1.0);
-        slot.record(2.0);
-        slot.record(3.0);
+        slot.record_batch(&[1.0, 2.0, 3.0]);
 
         let sketch = slot.flush();
         assert_eq!(sketch.count(), 3);
@@ -66,7 +67,7 @@ mod tests {
     #[test]
     fn test_flush_resets() {
         let slot = HistogramSlot::default();
-        slot.record(42.0);
+        slot.record_batch(&[42.0]);
 
         let sketch1 = slot.flush();
         assert_eq!(sketch1.count(), 1);
@@ -83,7 +84,7 @@ mod tests {
                 let slot = Arc::clone(&slot);
                 thread::spawn(move || {
                     for i in 0..1000 {
-                        slot.record(i as f64);
+                        slot.record_batch(&[i as f64]);
                     }
                 })
             })

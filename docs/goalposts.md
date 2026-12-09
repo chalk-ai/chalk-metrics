@@ -38,8 +38,8 @@ and `net.core.wmem_default` 212992, `net.unix.max_dgram_qlen` 512.
 
 The tables further down were recorded before the performance stack (delivery
 without stalling, sketch and tag-hash work, borrowed string tags, optional
-series retention) and are kept as the baseline. This section lists what the
-stack changed. Each bench was run on the commit before the stack and on the
+series retention) and are kept as the baseline. This section reports results for the original stack at `a231742`, before
+the merge with the full tag comparison and batched histogram changes. Each bench was run on the commit before the stack and on the
 last commit of the stack back to back, on the same shared machine as above
 while other workloads were running; timings are the best of two or three such
 passes, and differences under about 10% are noise.

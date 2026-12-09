@@ -52,18 +52,16 @@ fn run(retain: u32, seed: u64) {
     let started: Vec<AtomicU64> = (0..SLOTS).map(|_| AtomicU64::new(0)).collect();
     let completed: Vec<AtomicU64> = (0..SLOTS).map(|_| AtomicU64::new(0)).collect();
     let done = AtomicBool::new(false);
-    // How often each sparse series had to build its tags (was registered).
-    let sparse_registrations: Vec<AtomicU64> = (0..SPARSE).map(|_| AtomicU64::new(0)).collect();
+    let mut sparse_registrations = [0; SPARSE];
     let mut expected = vec![Totals::default(); SLOTS];
     let mut flushed_totals = vec![Totals::default(); SLOTS];
 
     std::thread::scope(|s| {
         let (client, started, completed, done) = (&client, &started, &completed, &done);
-        let sparse_registrations = &sparse_registrations;
         let sparse = s.spawn(move || {
             let mut mine = vec![Totals::default(); SLOTS];
             for _ in 0..SPARSE_BURSTS {
-                for (series, registrations) in sparse_registrations.iter().enumerate() {
+                for series in 0..SPARSE {
                     let slot = 2 * SERIES + series;
                     for _ in 0..3 {
                         started[slot].fetch_add(1, Ordering::SeqCst);
@@ -71,10 +69,7 @@ fn run(retain: u32, seed: u64) {
                             "stress_sparse",
                             &[],
                             series as u64,
-                            || {
-                                registrations.fetch_add(1, Ordering::SeqCst);
-                                tags(series)
-                            },
+                            || tags(series),
                             1,
                         );
                         completed[slot].fetch_add(1, Ordering::SeqCst);
@@ -134,6 +129,8 @@ fn run(retain: u32, seed: u64) {
 
         let flusher = s.spawn(move || {
             let mut totals = vec![Totals::default(); SLOTS];
+            let mut previous_tags = [const { std::sync::Weak::new() }; SPARSE];
+            let mut registrations = [0; SPARSE];
             let mut previous_before: Vec<u64> = vec![0; SLOTS];
             let mut absorb = |client: &MetricsClient| {
                 let before: Vec<u64> = completed.iter().map(|c| c.load(Ordering::SeqCst)).collect();
@@ -143,7 +140,14 @@ fn run(retain: u32, seed: u64) {
                 for metric in flushed {
                     let series: usize = metric.tags.pairs[0].1.parse().unwrap();
                     let slot = match (metric.metric_name, &metric.value) {
-                        ("stress_sparse", _) => 2 * SERIES + series,
+                        ("stress_sparse", _) => {
+                            let tags = std::sync::Arc::downgrade(&metric.tags);
+                            if !tags.ptr_eq(&previous_tags[series]) {
+                                registrations[series] += 1;
+                                previous_tags[series] = tags;
+                            }
+                            2 * SERIES + series
+                        }
                         (_, FlushedValue::Count(_)) => series,
                         (_, FlushedValue::Histogram(_)) => SERIES + series,
                         (_, FlushedValue::Gauge(_)) => unreachable!(),
@@ -183,7 +187,7 @@ fn run(retain: u32, seed: u64) {
             for _ in 0..3 {
                 absorb(client);
             }
-            totals
+            (totals, registrations)
         });
 
         for recorder in recorders.into_iter().chain([sparse]) {
@@ -194,7 +198,7 @@ fn run(retain: u32, seed: u64) {
             }
         }
         done.store(true, Ordering::SeqCst);
-        flushed_totals = flusher.join().unwrap();
+        (flushed_totals, sparse_registrations) = flusher.join().unwrap();
     });
 
     for slot in 0..SLOTS {
@@ -206,8 +210,7 @@ fn run(retain: u32, seed: u64) {
     // Each sparse series went idle for far longer than the retention window
     // between bursts, so it was removed and registered again while the other
     // recorders and the flusher were running.
-    for (series, registrations) in sparse_registrations.iter().enumerate() {
-        let registrations = registrations.load(Ordering::SeqCst);
+    for (series, registrations) in sparse_registrations.into_iter().enumerate() {
         assert!(
             registrations > 1,
             "retain={retain} seed={seed}: sparse series {series} was registered {registrations} time(s)"

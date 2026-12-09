@@ -591,15 +591,6 @@ fn expand_metric(
         quote! { chalk_metrics::__private::tags_match(pairs, &[ #( #match_pairs )* ]) }
     };
 
-    // Metrics without tags hash no fields, so their hash is a constant. It stays
-    // the std hasher's empty-input value, which `client::record_*` callers using
-    // the string API rely on to share the generated series.
-    let hasher = if tags.is_empty() {
-        quote! { ::std::collections::hash_map::DefaultHasher::new() }
-    } else {
-        quote! { chalk_metrics::__private::tag_hasher() }
-    };
-
     // The recording logic. Tagged metrics put it on the borrowed `Ref` struct and
     // the owned struct delegates; untagged metrics keep it on the owned struct.
     let record_method = match metric.kind {
@@ -612,12 +603,12 @@ fn expand_metric(
             /// Record a count delta.
             pub fn record_value(&self, value: i64) {
                 let hash = self.tags_hash();
-                chalk_metrics::client::record_count_named(
+                chalk_metrics::client::record_count_matched(
                     #ident::METRIC_NAME,
                     #ident::namespace(),
                     hash,
-                    || self.export_pairs(),
                     |pairs| self.tags_match(pairs),
+                    || self.export_pairs(),
                     value,
                 );
             }
@@ -626,12 +617,12 @@ fn expand_metric(
             /// Record a gauge value.
             pub fn record(&self, value: f64) {
                 let hash = self.tags_hash();
-                chalk_metrics::client::record_gauge_named(
+                chalk_metrics::client::record_gauge_matched(
                     #ident::METRIC_NAME,
                     #ident::namespace(),
                     hash,
-                    || self.export_pairs(),
                     |pairs| self.tags_match(pairs),
+                    || self.export_pairs(),
                     value,
                 );
             }
@@ -639,14 +630,22 @@ fn expand_metric(
         MetricKind::Histogram => quote! {
             /// Record a histogram observation.
             pub fn record(&self, value: f64) {
-                let hash = self.tags_hash();
-                chalk_metrics::client::record_histogram_named(
+                self.batch_record([value]);
+            }
+
+            /// Record observations with one tag hash and series lookup. An empty batch does nothing.
+            pub fn batch_record(&self, values: impl ::core::convert::AsRef<[f64]>) {
+                let values = values.as_ref();
+                if values.is_empty() {
+                    return;
+                }
+                chalk_metrics::client::record_histogram_batch_matched(
                     #ident::METRIC_NAME,
                     #ident::namespace(),
-                    hash,
-                    || self.export_pairs(),
+                    self.tags_hash(),
                     |pairs| self.tags_match(pairs),
-                    value,
+                    || self.export_pairs(),
+                    values,
                 );
             }
         },
@@ -675,6 +674,11 @@ fn expand_metric(
             pub fn record(&self, value: f64) {
                 self.borrowed().record(value);
             }
+
+            /// Record observations with one tag hash and series lookup. An empty batch does nothing.
+            pub fn batch_record(&self, values: impl ::core::convert::AsRef<[f64]>) {
+                self.borrowed().batch_record(values);
+            }
         },
     };
 
@@ -693,6 +697,17 @@ fn expand_metric(
                 self.inner.record(value);
             }
         },
+    };
+
+    let python_batch_record = if matches!(metric.kind, MetricKind::Histogram) {
+        quote! {
+            /// Record a sequence of observations with the same tags.
+            fn batch_record(&self, values: ::std::vec::Vec<f64>) {
+                self.inner.batch_record(values);
+            }
+        }
+    } else {
+        quote! {}
     };
 
     let python_wrapper = if python_bindings {
@@ -714,6 +729,7 @@ fn expand_metric(
                 }
 
                 #python_record_methods
+                #python_batch_record
             }
         }
     } else {
@@ -737,7 +753,7 @@ fn expand_metric(
         #[inline]
         fn tags_hash(&self) -> u64 {
             use ::std::hash::{Hash, Hasher};
-            let mut hasher = #hasher;
+            let mut hasher = ::std::collections::hash_map::DefaultHasher::new();
             self.hash(&mut hasher);
             hasher.finish()
         }
