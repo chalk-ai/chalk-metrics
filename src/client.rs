@@ -433,10 +433,24 @@ pub fn record_histogram_matched(
     make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
     value: f64,
 ) {
+    record_histogram_batch_matched(name, namespace, tags_hash, matches, make_tags, &[value]);
+}
+
+/// Batch recording support for generated histograms with borrowed tag comparisons.
+#[doc(hidden)]
+#[inline]
+pub fn record_histogram_batch_matched(
+    name: MetricName,
+    namespace: &'static [&'static str],
+    tags_hash: u64,
+    matches: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
+    make_tags: impl FnOnce() -> Vec<(&'static str, std::borrow::Cow<'static, str>)>,
+    values: &[f64],
+) {
     if let Some(client) = GLOBAL.get() {
         client
             .aggregator
-            .record_histogram_matched(name, namespace, tags_hash, matches, make_tags, value);
+            .record_histogram_batch_matched(name, namespace, tags_hash, matches, make_tags, values);
     }
 }
 

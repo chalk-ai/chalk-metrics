@@ -374,25 +374,25 @@ impl StripedAggMap {
         make_tags: impl FnOnce() -> TagPairs,
         value: f64,
     ) {
-        self.record_histogram_with_tags(name, namespace, tags_hash, make_tags(), value);
+        self.record_histogram_with_tags(name, namespace, tags_hash, make_tags(), &[value]);
     }
 
     #[inline]
-    pub(crate) fn record_histogram_matched(
+    pub(crate) fn record_histogram_batch_matched(
         &self,
         name: MetricName,
         namespace: &'static [&'static str],
         tags_hash: u64,
         matches: impl Fn(&[(&'static str, std::borrow::Cow<'static, str>)]) -> bool,
         make: impl FnOnce() -> TagPairs,
-        value: f64,
+        values: &[f64],
     ) {
         self.record_histogram_with_tags(
             name,
             namespace,
             tags_hash,
             BorrowedTags { matches, make },
-            value,
+            values,
         );
     }
 
@@ -403,8 +403,11 @@ impl StripedAggMap {
         namespace: &'static [&'static str],
         tags_hash: u64,
         tags: T,
-        value: f64,
+        values: &[f64],
     ) {
+        let Some((&last, rest)) = values.split_last() else {
+            return;
+        };
         let combined = combine_hash(name.hash(), tags_hash);
         let query = SeriesLookup {
             fingerprint: combined,
@@ -417,13 +420,13 @@ impl StripedAggMap {
         let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
         let raw_tags = if let Some((key, slot)) = guard.get_key_value_mut(&query) {
             if let AggSlot::Histogram(slot) = slot {
-                slot.record(value);
+                slot.record_batch(values);
             }
             self.raw_sender.as_ref().map(|_| Arc::clone(&key.tags_data))
         } else {
             let slot = if self.aggregate_histograms {
                 let slot = HistogramSlot::new(self.max_buckets, self.initial_error);
-                slot.record(value);
+                slot.record_batch(values);
                 AggSlot::Histogram(slot)
             } else {
                 AggSlot::RawDistribution
@@ -440,17 +443,24 @@ impl StripedAggMap {
             raw_tags
         };
         drop(guard);
-        if let (Some(sender), Some(tags)) = (&self.raw_sender, raw_tags)
-            && sender
-                .try_send(RawDistributionPoint {
-                    namespace,
-                    metric_name: name.as_str(),
-                    tags,
-                    value,
-                })
-                .is_err()
-        {
-            self.dropped_raw_samples.fetch_add(1, Ordering::Relaxed);
+        if let (Some(sender), Some(tags)) = (&self.raw_sender, raw_tags) {
+            let send = |value, tags| {
+                if sender
+                    .try_send(RawDistributionPoint {
+                        namespace,
+                        metric_name: name.as_str(),
+                        tags,
+                        value,
+                    })
+                    .is_err()
+                {
+                    self.dropped_raw_samples.fetch_add(1, Ordering::Relaxed);
+                }
+            };
+            for &value in rest {
+                send(value, Arc::clone(&tags));
+            }
+            send(last, tags);
         }
     }
 
@@ -659,6 +669,30 @@ mod tests {
     }
 
     #[test]
+    fn batch_overflow_counts_each_dropped_point_and_keeps_the_full_sketch() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let map = StripedAggMap::new(200, 0.001, Some(sender)).with_histogram_aggregation(true);
+        map.record_histogram_batch_matched(
+            MetricName::new("latency"),
+            &[],
+            42,
+            |_| false,
+            Vec::new,
+            &[2.0, 1.0, 5.0, 3.0],
+        );
+        assert_eq!(receiver.try_recv().unwrap().value, 2.0);
+        assert_eq!(receiver.try_recv().unwrap().value, 1.0);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(map.dropped_raw_samples(), 2);
+        let flushed = map.flush();
+        let FlushedValue::Histogram(sketch) = &flushed[0].value else {
+            panic!("expected a histogram");
+        };
+        assert_eq!(sketch.count(), 4);
+        assert_eq!(sketch.sum(), 11.0);
+    }
+
+    #[test]
     fn colliding_tag_hashes_preserve_raw_distribution_tags() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
         let map = StripedAggMap::new(200, 0.001, Some(sender));
@@ -700,17 +734,24 @@ mod tests {
             let make = || vec![("tenant", tenant.clone().into())];
             map.record_count_matched(MetricName::new("count"), &[], 42, matches, make, 1);
             map.record_gauge_matched(MetricName::new("gauge"), &[], 42, matches, make, 1.0);
-            map.record_histogram_matched(MetricName::new("histogram"), &[], 42, matches, make, 1.0);
+            map.record_histogram_batch_matched(
+                MetricName::new("histogram"),
+                &[],
+                42,
+                matches,
+                make,
+                &[1.0],
+            );
             let cached = || panic!("borrowed matching does not rebuild cached tags");
             map.record_count_matched(MetricName::new("count"), &[], 42, matches, cached, 2);
             map.record_gauge_matched(MetricName::new("gauge"), &[], 42, matches, cached, 2.0);
-            map.record_histogram_matched(
+            map.record_histogram_batch_matched(
                 MetricName::new("histogram"),
                 &[],
                 42,
                 matches,
                 cached,
-                2.0,
+                &[2.0],
             );
         }
         let flushed = map.flush();

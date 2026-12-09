@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,9 +17,12 @@ use chalk_metrics::{client, define_metrics};
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CollidingTag(String);
 
+static TAG_HASH_CALLS: AtomicUsize = AtomicUsize::new(0);
+
 impl Hash for CollidingTag {
     fn hash<H: Hasher>(&self, _state: &mut H) {
-        // Exercise generated comparisons with deterministic tag-hash collisions.
+        // Count hashing while forcing deterministic collisions.
+        TAG_HASH_CALLS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -72,7 +76,7 @@ impl Exporter for Capture {
                 FlushedValue::Count(value) => *value as f64,
                 FlushedValue::Gauge(value) => *value,
                 FlushedValue::Histogram(sketch) => {
-                    assert_eq!(sketch.count(), 2);
+                    assert_eq!(sketch.count(), 4);
                     sketch.sum()
                 }
             };
@@ -120,12 +124,22 @@ fn generated_metrics_compare_optional_aliased_tags_on_hash_matches() {
                 zone: Some(CollidingTag(zone.clone())),
             }
             .record(value as f64);
-            Histogram {
-                tenant: CollidingTag(tenant.clone()),
-                zone: Some(CollidingTag(zone.clone())),
-            }
-            .record(value as f64);
-            expected_raw.push(("histogram".to_owned(), pairs.clone(), value as f64));
+        }
+        let histogram = Histogram {
+            tenant: CollidingTag(tenant.clone()),
+            zone: Some(CollidingTag(zone.clone())),
+        };
+        let base = (series + 1) as f64;
+        histogram.record(base);
+        let before = TAG_HASH_CALLS.load(Ordering::Relaxed);
+        histogram.batch_record([]);
+        assert_eq!(TAG_HASH_CALLS.load(Ordering::Relaxed), before);
+        let batch = [base * 10.0, base, base];
+        histogram.batch_record(batch);
+        // One hash of each of the two tags, independent of the number of observations.
+        assert_eq!(TAG_HASH_CALLS.load(Ordering::Relaxed) - before, 2);
+        for value in [base].into_iter().chain(batch) {
+            expected_raw.push(("histogram".to_owned(), pairs.clone(), value));
         }
         expected.push((
             "count".to_owned(),
@@ -137,7 +151,7 @@ fn generated_metrics_compare_optional_aliased_tags_on_hash_matches() {
             pairs.clone(),
             ((series + 1) * 10) as f64,
         ));
-        expected.push(("histogram".to_owned(), pairs, ((series + 1) * 11) as f64));
+        expected.push(("histogram".to_owned(), pairs, base * 13.0));
     }
     // Equal values and hashes with a different alias still identify a distinct series.
     OtherKey {

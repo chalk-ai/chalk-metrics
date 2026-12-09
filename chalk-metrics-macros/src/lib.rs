@@ -596,14 +596,22 @@ fn expand_metric(
         MetricKind::Histogram => quote! {
             /// Record a histogram observation.
             pub fn record(&self, value: f64) {
-                let hash = self.tags_hash();
-                chalk_metrics::client::record_histogram_matched(
+                self.batch_record([value]);
+            }
+
+            /// Record observations with one tag hash and series lookup. An empty batch does nothing.
+            pub fn batch_record(&self, values: impl ::core::convert::AsRef<[f64]>) {
+                let values = values.as_ref();
+                if values.is_empty() {
+                    return;
+                }
+                chalk_metrics::client::record_histogram_batch_matched(
                     Self::METRIC_NAME,
                     Self::namespace(),
-                    hash,
+                    self.tags_hash(),
                     |pairs| self.matches_pairs(pairs),
                     || self.export_pairs(),
-                    value,
+                    values,
                 );
             }
         },
@@ -626,6 +634,17 @@ fn expand_metric(
         },
     };
 
+    let python_batch_record = if matches!(metric.kind, MetricKind::Histogram) {
+        quote! {
+            /// Record a sequence of observations with the same tags.
+            fn batch_record(&self, values: ::std::vec::Vec<f64>) {
+                self.inner.batch_record(values);
+            }
+        }
+    } else {
+        quote! {}
+    };
+
     let python_wrapper = if python_bindings {
         quote! {
             #[::pyo3::pyclass(name = #py_name, frozen)]
@@ -645,6 +664,7 @@ fn expand_metric(
                 }
 
                 #python_record_methods
+                #python_batch_record
             }
         }
     } else {

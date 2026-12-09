@@ -114,11 +114,12 @@ fn main() {
         status: Status::Failure,
     }.record_value(5);
 
-    // Histogram — f64 value
-    HttpRequestLatency {
+    let latency = HttpRequestLatency {
         endpoint: Endpoint::from("/api"),
         status: Status::Success,
-    }.record(0.042);
+    };
+    latency.record(0.042);
+    latency.batch_record([0.010, 0.025, 0.018]);
 
     // Gauge — f64 value (top-level, no namespace)
     Uptime {}.record(42.0);
@@ -244,17 +245,18 @@ Endpoint("/api")
 
 Metric classes accept the generated tag objects and retain their Rust recording
 API. Count metrics expose `record()` and `record_value(value)`; gauges and
-histograms expose `record(value)`:
+histograms expose `record(value)`. Histograms also accept a sequence of observations
+with the same tags through `batch_record(values)`.
 
 ```python
 RequestCount(status=Status.Success, endpoint=Endpoint("/api")).record()
-RequestDurationMs(status=Status.Success, endpoint=Endpoint("/api")).record(5.0)
+RequestDurationMs(status=Status.Success, endpoint=Endpoint("/api")).batch_record([5.0, 8.0])
 ```
 
 A binding module still registers the generated classes with Python. That
 registration is handled by the metric-binding layer.
 
-Generated metric structs expose `NAME`, `namespace()`, `export_pairs()`, and type-specific recording methods. Count metrics support `.record()` and `.record_value(i64)`. Gauge and histogram metrics support `.record(f64)`.
+Generated metric structs expose `NAME`, `namespace()`, `export_pairs()`, and type-specific recording methods. Count metrics support `.record()` and `.record_value(i64)`. Gauge and histogram metrics support `.record(f64)`. Histograms also accept arrays, slices, and vectors of `f64` via `.batch_record(values)`. A nonempty batch shares one tag hash and series lookup across all observations. An empty batch does nothing.
 
 ## Migrating From JSON Codegen
 
