@@ -67,6 +67,6 @@ Guidance for coding agents working in this repository.
 - Tag types implement the hidden `MetricTag` trait, whose `type Ref<'a>` is `&'a str` (string tags) or `Self` (enum tags); `TagRef` is the borrowed-value trait (`value_str`, `export_value`). The owned struct records through `borrowed()`, so the `Ref` struct's derived `Hash` is the only tag hash and both forms are one series by construction
 
 ### Flush Behavior
-- Counts, gauges, and histograms are drained from the map on flush
+- By default every series is drained on flush. With `retain_idle_series(n)`, count, histogram and raw-distribution entries are evicted after n consecutive idle flushes. Only entries recorded since the last flush are exported. Gauges are always drained
 - Gauges export the latest value recorded since the previous flush
 - Tags data is `Arc`-shared — flush does a cheap pointer bump, no string copies

@@ -57,7 +57,13 @@ impl std::hash::Hash for SeriesKey {
 }
 
 type TagPairs = Vec<(&'static str, std::borrow::Cow<'static, str>)>;
-type Stripe = Mutex<HashMap<SeriesKey, AggSlot>>;
+struct AggEntry {
+    slot: AggSlot,
+    touched: bool,
+    idle_flushes: u32,
+}
+
+type Stripe = Mutex<HashMap<SeriesKey, AggEntry>>;
 
 trait RecordTags {
     fn matches(&self, pairs: &TagPairs) -> bool;
@@ -152,6 +158,7 @@ pub struct StripedAggMap {
     max_buckets: u64,
     initial_error: f64,
     aggregate_histograms: bool,
+    retain_idle_flushes: u32,
     tag_hash_collisions: AtomicU64,
     dropped_raw_samples: AtomicU64,
     raw_sender: Option<tokio::sync::mpsc::Sender<RawDistributionPoint>>,
@@ -171,6 +178,7 @@ impl StripedAggMap {
             max_buckets,
             initial_error,
             aggregate_histograms: raw_sender.is_none(),
+            retain_idle_flushes: 0,
             tag_hash_collisions: AtomicU64::new(0),
             dropped_raw_samples: AtomicU64::new(0),
             raw_sender,
@@ -180,6 +188,18 @@ impl StripedAggMap {
     pub(crate) fn with_histogram_aggregation(mut self, enabled: bool) -> Self {
         self.aggregate_histograms = enabled;
         self
+    }
+
+    pub(crate) fn with_retained_idle_flushes(mut self, flushes: u32) -> Self {
+        self.retain_idle_flushes = flushes;
+        self
+    }
+
+    #[inline]
+    fn mark_touched(&self, entry: &mut AggEntry) {
+        if self.retain_idle_flushes > 0 && !entry.touched {
+            entry.touched = true;
+        }
     }
 
     /// Record a count, materializing tags on every call to compare full identity.
@@ -255,8 +275,8 @@ impl StripedAggMap {
         let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
         let found = guard.get_mut(&query);
         self.count_collision(query.collided.get());
-        let slot = match found {
-            Some(slot) => slot,
+        let entry = match found {
+            Some(entry) => entry,
             None => self
                 .new_series(
                     &mut guard,
@@ -268,7 +288,8 @@ impl StripedAggMap {
                 )
                 .into_mut(),
         };
-        if let AggSlot::Count(slot) = slot {
+        self.mark_touched(entry);
+        if let AggSlot::Count(slot) = &entry.slot {
             slot.record(delta);
         }
     }
@@ -346,8 +367,8 @@ impl StripedAggMap {
         let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
         let found = guard.get_mut(&query);
         self.count_collision(query.collided.get());
-        let slot = match found {
-            Some(slot) => slot,
+        let entry = match found {
+            Some(entry) => entry,
             None => self
                 .new_series(
                     &mut guard,
@@ -359,7 +380,7 @@ impl StripedAggMap {
                 )
                 .into_mut(),
         };
-        if let AggSlot::Gauge(slot) = slot {
+        if let AggSlot::Gauge(slot) = &entry.slot {
             slot.record(value);
         }
     }
@@ -440,9 +461,9 @@ impl StripedAggMap {
         let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
         let found = guard.get_key_value_mut(&query);
         self.count_collision(query.collided.get());
-        let (slot, raw_tags) = match found {
-            Some((key, slot)) => (
-                slot,
+        let (entry, raw_tags) = match found {
+            Some((key, entry)) => (
+                entry,
                 self.raw_sender.as_ref().map(|_| Arc::clone(&key.tags_data)),
             ),
             None => {
@@ -461,7 +482,8 @@ impl StripedAggMap {
                 (entry.into_mut(), raw_tags)
             }
         };
-        if let AggSlot::Histogram(slot) = slot {
+        self.mark_touched(entry);
+        if let AggSlot::Histogram(slot) = &entry.slot {
             slot.record_batch(values);
         }
         drop(guard);
@@ -489,13 +511,13 @@ impl StripedAggMap {
     #[inline(never)]
     fn new_series<'a>(
         &self,
-        map: &'a mut HashMap<SeriesKey, AggSlot>,
+        map: &'a mut HashMap<SeriesKey, AggEntry>,
         name: MetricName,
         namespace: &'static [&'static str],
         tags_hash: u64,
         kind: MetricKind,
         tags: TagPairs,
-    ) -> hashbrown::hash_map::OccupiedEntry<'a, SeriesKey, AggSlot> {
+    ) -> hashbrown::hash_map::OccupiedEntry<'a, SeriesKey, AggEntry> {
         let key = SeriesKey::new(name, namespace, tags_hash, kind, tags);
         let slot = match kind {
             MetricKind::Count => AggSlot::Count(CountSlot::new()),
@@ -505,7 +527,11 @@ impl StripedAggMap {
             }
             MetricKind::Histogram => AggSlot::RawDistribution,
         };
-        map.entry(key).or_insert_entry(slot)
+        map.entry(key).or_insert_entry(AggEntry {
+            slot,
+            touched: true,
+            idle_flushes: 0,
+        })
     }
 
     #[inline]
@@ -528,43 +554,35 @@ impl StripedAggMap {
 
         for stripe in self.stripes.iter() {
             let mut guard = stripe.lock();
-            guard.retain(|key, slot| match slot {
-                AggSlot::RawDistribution => false,
-                AggSlot::Count(count_slot) => {
-                    let value = count_slot.flush();
+            guard.retain(|key, entry| {
+                let retain = self.retain_idle_flushes > 0 && key.kind != MetricKind::Gauge;
+                if retain {
+                    if !entry.touched {
+                        entry.idle_flushes = entry.idle_flushes.saturating_add(1);
+                        return entry.idle_flushes < self.retain_idle_flushes;
+                    }
+                    entry.touched = false;
+                    entry.idle_flushes = 0;
+                }
+
+                let value = match &entry.slot {
+                    AggSlot::RawDistribution => None,
+                    AggSlot::Count(slot) => Some(FlushedValue::Count(slot.flush())),
+                    AggSlot::Gauge(slot) => slot.flush().map(FlushedValue::Gauge),
+                    AggSlot::Histogram(slot) => {
+                        let sketch = slot.flush();
+                        (sketch.count() > 0).then_some(FlushedValue::Histogram(sketch))
+                    }
+                };
+                if let Some(value) = value {
                     flushed.push(FlushedMetric {
                         namespace: key.namespace,
                         metric_name: key.metric_name,
                         tags: Arc::clone(&key.tags_data),
-                        value: FlushedValue::Count(value),
+                        value,
                     });
-                    false
                 }
-                AggSlot::Gauge(gauge_slot) => {
-                    if let Some(value) = gauge_slot.flush() {
-                        flushed.push(FlushedMetric {
-                            namespace: key.namespace,
-                            metric_name: key.metric_name,
-                            tags: Arc::clone(&key.tags_data),
-                            value: FlushedValue::Gauge(value),
-                        });
-                    }
-                    // Records hold this stripe lock too, so removing the slot
-                    // cannot discard a write made after this flush.
-                    false
-                }
-                AggSlot::Histogram(hist_slot) => {
-                    let sketch = hist_slot.flush();
-                    if sketch.count() > 0 {
-                        flushed.push(FlushedMetric {
-                            namespace: key.namespace,
-                            metric_name: key.metric_name,
-                            tags: Arc::clone(&key.tags_data),
-                            value: FlushedValue::Histogram(sketch),
-                        });
-                    }
-                    false
-                }
+                retain
             });
         }
 
@@ -1075,5 +1093,184 @@ mod tests {
             FlushedValue::Count(v) => assert_eq!(*v, 8000),
             _ => panic!("expected count"),
         }
+    }
+
+    fn entry_count(map: &StripedAggMap) -> usize {
+        map.stripes.iter().map(|stripe| stripe.lock().len()).sum()
+    }
+
+    fn retaining_map(flushes: u32) -> StripedAggMap {
+        make_map().with_retained_idle_flushes(flushes)
+    }
+
+    #[test]
+    fn default_flush_removes_entries_of_every_kind() {
+        let map = make_map();
+        map.record_count("c", &[], 1, Vec::new, 1);
+        map.record_gauge("g", &[], 2, Vec::new, 1.0);
+        map.record_histogram("h", &[], 3, Vec::new, 1.0);
+        assert_eq!(entry_count(&map), 3);
+        assert_eq!(map.flush().len(), 3);
+        assert_eq!(entry_count(&map), 0);
+    }
+
+    #[test]
+    fn retained_count_keeps_tags_and_emits_only_new_delta() {
+        let map = retaining_map(2);
+        map.record_count("c", &[], 1, || vec![("k", "v".into())], 5);
+        let flushed = map.flush();
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(flushed[0].value, FlushedValue::Count(5)));
+        assert_eq!(entry_count(&map), 1);
+
+        map.record_count_matched(
+            MetricName::new("c"),
+            &[],
+            1,
+            |pairs| pairs == [("k", "v".into())],
+            || panic!("series was retained"),
+            3,
+        );
+        let flushed = map.flush();
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(flushed[0].value, FlushedValue::Count(3)));
+        assert_eq!(flushed[0].tags.pairs, [("k", "v".into())]);
+    }
+
+    #[test]
+    fn retained_count_is_evicted_after_idle_flushes() {
+        let map = retaining_map(2);
+        map.record_count("c", &[], 1, Vec::new, 5);
+        assert_eq!(map.flush().len(), 1);
+        // Untouched retained counts emit nothing.
+        assert_eq!(map.flush().len(), 0);
+        assert_eq!(entry_count(&map), 1);
+        assert_eq!(map.flush().len(), 0);
+        assert_eq!(entry_count(&map), 0);
+
+        let made = std::cell::Cell::new(false);
+        map.record_count(
+            "c",
+            &[],
+            1,
+            || {
+                made.set(true);
+                Vec::new()
+            },
+            1,
+        );
+        assert!(made.get(), "evicted series registers again");
+        assert_eq!(map.flush().len(), 1);
+    }
+
+    #[test]
+    fn a_record_resets_the_idle_count() {
+        let map = retaining_map(2);
+        map.record_count("c", &[], 1, Vec::new, 1);
+        map.flush();
+        map.flush(); // idle 1
+        map.record_count("c", &[], 1, Vec::new, 1);
+        assert_eq!(map.flush().len(), 1); // touched: idle back to 0
+        map.flush(); // idle 1
+        assert_eq!(entry_count(&map), 1);
+        map.flush(); // idle 2: removed
+        assert_eq!(entry_count(&map), 0);
+    }
+
+    #[test]
+    fn touched_count_summing_to_zero_still_emits_zero() {
+        let map = retaining_map(2);
+        map.record_count("c", &[], 1, Vec::new, 4);
+        map.record_count("c", &[], 1, Vec::new, -4);
+        let flushed = map.flush();
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(flushed[0].value, FlushedValue::Count(0)));
+        map.record_count("c", &[], 1, Vec::new, 2);
+        map.record_count("c", &[], 1, Vec::new, -2);
+        let flushed = map.flush();
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(flushed[0].value, FlushedValue::Count(0)));
+        assert_eq!(map.flush().len(), 0);
+    }
+
+    #[test]
+    fn retained_histogram_emits_only_when_touched_and_is_evicted() {
+        let map = retaining_map(2);
+        map.record_histogram("h", &[], 1, || vec![("k", "v".into())], 1.0);
+        map.record_histogram_batch_matched(
+            MetricName::new("h"),
+            &[],
+            1,
+            |pairs| pairs == [("k", "v".into())],
+            || panic!("cached"),
+            &[3.0],
+        );
+        let flushed = map.flush();
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(&flushed[0].value, FlushedValue::Histogram(s) if s.count() == 2));
+
+        map.record_histogram_batch_matched(
+            MetricName::new("h"),
+            &[],
+            1,
+            |pairs| pairs == [("k", "v".into())],
+            || panic!("series was retained"),
+            &[10.0],
+        );
+        let flushed = map.flush();
+        assert_eq!(flushed.len(), 1);
+        match &flushed[0].value {
+            FlushedValue::Histogram(s) => {
+                assert_eq!(s.count(), 1);
+                assert_eq!(s.sum(), 10.0);
+            }
+            _ => panic!("expected histogram"),
+        }
+        assert_eq!(map.flush().len(), 0);
+        assert_eq!(entry_count(&map), 1);
+        assert_eq!(map.flush().len(), 0);
+        assert_eq!(entry_count(&map), 0);
+    }
+
+    #[test]
+    fn gauges_behave_the_same_when_retaining() {
+        let map = retaining_map(1);
+        map.record_gauge("g", &[], 1, Vec::new, 7.0);
+        assert!(matches!(map.flush()[0].value, FlushedValue::Gauge(v) if v == 7.0));
+        assert_eq!(entry_count(&map), 0);
+        assert!(map.flush().is_empty());
+        map.record_gauge("g", &[], 1, Vec::new, 8.0);
+        assert!(matches!(map.flush()[0].value, FlushedValue::Gauge(v) if v == 8.0));
+    }
+
+    #[test]
+    fn raw_distribution_entries_are_retained_and_evicted() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let map = StripedAggMap::new(200, 0.001, Some(tx)).with_retained_idle_flushes(2);
+        map.record_histogram("h", &[], 1, || vec![("k", "v".into())], 1.0);
+        assert_eq!(entry_count(&map), 1);
+        assert_eq!(map.flush().len(), 0, "raw entries never emit");
+        assert_eq!(entry_count(&map), 1);
+        map.record_histogram_batch_matched(
+            MetricName::new("h"),
+            &[],
+            1,
+            |pairs| pairs == [("k", "v".into())],
+            || panic!("tags cached"),
+            &[2.0],
+        );
+        assert_eq!(map.flush().len(), 0);
+        assert_eq!(entry_count(&map), 1);
+        map.flush();
+        assert_eq!(entry_count(&map), 1);
+        map.flush();
+        assert_eq!(entry_count(&map), 0);
+
+        // Without retention the raw entry goes at the first flush.
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let map = StripedAggMap::new(200, 0.001, Some(tx));
+        map.record_histogram("h", &[], 1, Vec::new, 1.0);
+        map.flush();
+        assert_eq!(entry_count(&map), 0);
     }
 }
