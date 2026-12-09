@@ -9,6 +9,7 @@ use syn::{
 };
 
 mod kw {
+    syn::custom_keyword!(legacy_from_py_object);
     syn::custom_keyword!(group);
     syn::custom_keyword!(namespace);
     syn::custom_keyword!(parent);
@@ -22,6 +23,8 @@ pub fn define_tags(input: TokenStream) -> TokenStream {
     expand_tags(input, false).into()
 }
 
+/// Defines Python tag classes. On PyO3 before 0.28, start the invocation with
+/// `#![pyo3(legacy_from_py_object)]` to use automatic extraction of Clone classes.
 #[doc(hidden)]
 #[proc_macro]
 pub fn define_tags_python(input: TokenStream) -> TokenStream {
@@ -55,6 +58,7 @@ pub fn define_metrics_python(input: TokenStream) -> TokenStream {
 }
 
 struct TagsInput {
+    legacy_from_py_object: bool,
     tags: Vec<TagDef>,
 }
 
@@ -67,6 +71,24 @@ struct TagDef {
 
 impl Parse for TagsInput {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let mut legacy_from_py_object = false;
+        for attr in input.call(syn::Attribute::parse_inner)? {
+            if !attr.path().is_ident("pyo3") {
+                return Err(Error::new_spanned(
+                    attr,
+                    "expected #![pyo3(legacy_from_py_object)]",
+                ));
+            }
+            attr.parse_args::<kw::legacy_from_py_object>()?;
+            if legacy_from_py_object {
+                return Err(Error::new_spanned(
+                    attr,
+                    "duplicate legacy_from_py_object option",
+                ));
+            }
+            legacy_from_py_object = true;
+        }
+
         let mut tags = Vec::new();
         while !input.is_empty() {
             let vis: Visibility = input.parse()?;
@@ -104,11 +126,15 @@ impl Parse for TagsInput {
                 values,
             });
         }
-        Ok(Self { tags })
+        Ok(Self {
+            legacy_from_py_object,
+            tags,
+        })
     }
 }
 
 fn expand_tags(input: TagsInput, python_bindings: bool) -> TokenStream2 {
+    let from_py_object = (!input.legacy_from_py_object).then(|| quote!(, from_py_object));
     let tags = input.tags.into_iter().map(|tag| {
         let vis = tag.vis;
         let ident = tag.ident;
@@ -116,7 +142,7 @@ fn expand_tags(input: TagsInput, python_bindings: bool) -> TokenStream2 {
 
         if let Some(values) = tag.values {
             let python_class = if python_bindings {
-                quote! { #[::pyo3::pyclass(frozen, eq, eq_int, hash, from_py_object)] }
+                quote! { #[::pyo3::pyclass(frozen, eq, eq_int, hash #from_py_object)] }
             } else {
                 quote! {}
             };
@@ -170,7 +196,7 @@ fn expand_tags(input: TagsInput, python_bindings: bool) -> TokenStream2 {
             }
         } else {
             let python_class = if python_bindings {
-                quote! { #[::pyo3::pyclass(frozen, eq, hash, from_py_object)] }
+                quote! { #[::pyo3::pyclass(frozen, eq, hash #from_py_object)] }
             } else {
                 quote! {}
             };
@@ -874,4 +900,37 @@ fn to_snake_case(s: &str) -> String {
         result.extend(ch.to_lowercase());
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_python_tags_only_omit_from_py_object() {
+        let tags = quote! {
+            pub Endpoint => "endpoint";
+            pub Status => "status" { Success => "success", Failure => "failure" }
+        };
+        let default = expand_tags(syn::parse2(tags.clone()).unwrap(), true).to_string();
+        let legacy = expand_tags(
+            syn::parse2(quote! {
+                #![pyo3(legacy_from_py_object)]
+                #tags
+            })
+            .unwrap(),
+            true,
+        )
+        .to_string();
+
+        let mut expected = default;
+        for options in [quote!(frozen, eq, hash), quote!(frozen, eq, eq_int, hash)] {
+            let modern_class = quote!(#[::pyo3::pyclass(#options, from_py_object)]).to_string();
+            let legacy_class = quote!(#[::pyo3::pyclass(#options)]).to_string();
+            assert!(expected.contains(&modern_class));
+            expected = expected.replace(&modern_class, &legacy_class);
+        }
+        assert!(!legacy.contains("from_py_object"));
+        assert_eq!(legacy, expected);
+    }
 }

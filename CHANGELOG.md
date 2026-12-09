@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Use `#![pyo3(legacy_from_py_object)]` at the start of a `define_tags_python!` invocation to generate string and enum tags for PyO3 before 0.28.
+
 ## [0.0.7](https://github.com/chalk-ai/chalk-metrics/compare/v0.0.6...v0.0.7) - 2026-12-09
 
 ### Added

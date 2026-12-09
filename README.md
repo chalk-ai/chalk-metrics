@@ -256,6 +256,22 @@ Status.Success
 Endpoint("/api")
 ```
 
+For a binding crate using PyO3 before 0.28 (for example, 0.26), depend on
+`chalk-metrics` with its `python-bindings` feature disabled and invoke
+`chalk-metrics-macros` directly. Put the option at the start of each tag
+declaration that uses the older PyO3:
+
+```rust
+chalk_metrics_macros::define_tags_python! {
+    #![pyo3(legacy_from_py_object)]
+    pub Endpoint => "endpoint";
+    pub Status => "status" { Success => "success", Failure => "failure" }
+}
+```
+
+This uses the caller's PyO3 to extract cloned string and enum tags automatically.
+On PyO3 0.28 and later, omit the option to generate `#[pyclass(from_py_object)]`.
+
 Metric classes accept the generated tag objects and retain their Rust recording
 API. Count metrics expose `record()` and `record_value(value)`; gauges and
 histograms expose `record(value)`. Histograms also accept a sequence of observations

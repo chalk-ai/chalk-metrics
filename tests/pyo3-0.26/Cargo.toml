@@ -1,0 +1,17 @@
+[package]
+name = "legacy-python-tags-test"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Resolve PyO3 separately from the main workspace's python-bindings feature.
+[workspace]
+
+[[test]]
+name = "tags"
+path = "tags.rs"
+
+[dev-dependencies]
+chalk-metrics = { path = "../.." }
+chalk-metrics-macros = { path = "../../chalk-metrics-macros" }
+pyo3 = { version = "0.26", features = ["auto-initialize"] }

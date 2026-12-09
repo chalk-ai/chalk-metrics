@@ -25,6 +25,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --workspace
       - run: cargo test --locked --workspace --all-features
+      - run: cargo test --manifest-path tests/pyo3-0.26/Cargo.toml
       # --all-targets also type-checks benches and examples.
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
