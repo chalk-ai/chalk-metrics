@@ -114,7 +114,13 @@ impl MetricsClientBuilder {
         self
     }
 
-    /// Set the initial histogram error bound (default: 0.001).
+    /// Set the relative error histograms start with (default: 0.001).
+    ///
+    /// This is not a permanent bound: when a histogram needs more than
+    /// [`max_buckets`](Self::max_buckets) buckets, adjacent buckets are merged
+    /// and the error grows. After compaction it depends on the bucket count and
+    /// the value range; for positive values it is at most
+    /// `tanh(ln(max / min) / (max_buckets - 1))`.
     pub fn initial_error(mut self, e: f64) -> Self {
         self.initial_error = e;
         self
@@ -231,6 +237,13 @@ impl MetricsClient {
         self.aggregator.dropped_raw_samples()
     }
 
+    /// Number of lookups that encountered a different tag set with the same
+    /// metric name, namespace, kind and tag hash. Each lookup counts at most
+    /// once, including a lookup for a batch. Each tag set keeps its own series.
+    pub fn tag_hash_collisions(&self) -> u64 {
+        self.aggregator.tag_hash_collisions()
+    }
+
     /// Shut down the flush worker, draining accepted raw samples and performing
     /// a final export before joining the worker. Stop all recording threads first.
     /// This blocks on exporters and must not be called from an exporter callback.
@@ -253,6 +266,13 @@ pub fn builder() -> MetricsClientBuilder {
 /// queue. Returns zero before initialization. Transport failures are separate.
 pub fn dropped_raw_samples() -> u64 {
     GLOBAL.get().map_or(0, MetricsClient::dropped_raw_samples)
+}
+
+/// Number of recordings on the global client that stepped past a different tag
+/// set with the same hash (see [`MetricsClient::tag_hash_collisions`]). Such
+/// tag sets are kept as separate series. Returns zero before initialization.
+pub fn tag_hash_collisions() -> u64 {
+    GLOBAL.get().map_or(0, MetricsClient::tag_hash_collisions)
 }
 
 /// Shut down the global metrics client. Safe to call multiple times.

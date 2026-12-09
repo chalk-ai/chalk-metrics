@@ -102,6 +102,7 @@ struct SeriesLookup<'a, T> {
     tags_hash: u64,
     kind: MetricKind,
     tags: &'a T,
+    collided: std::cell::Cell<bool>,
 }
 
 impl<T> std::hash::Hash for SeriesLookup<'_, T> {
@@ -117,7 +118,13 @@ impl<T: RecordTags> hashbrown::Equivalent<SeriesKey> for SeriesLookup<'_, T> {
             && self.metric_name == key.metric_name
             && self.tags_hash == key.tags_hash
             && self.kind == key.kind
-            && self.tags.matches(&key.tags_data.pairs)
+            && {
+                let matched = self.tags.matches(&key.tags_data.pairs);
+                if !matched {
+                    self.collided.set(true);
+                }
+                matched
+            }
     }
 }
 
@@ -145,6 +152,7 @@ pub struct StripedAggMap {
     max_buckets: u64,
     initial_error: f64,
     aggregate_histograms: bool,
+    tag_hash_collisions: AtomicU64,
     dropped_raw_samples: AtomicU64,
     raw_sender: Option<tokio::sync::mpsc::Sender<RawDistributionPoint>>,
 }
@@ -163,6 +171,7 @@ impl StripedAggMap {
             max_buckets,
             initial_error,
             aggregate_histograms: raw_sender.is_none(),
+            tag_hash_collisions: AtomicU64::new(0),
             dropped_raw_samples: AtomicU64::new(0),
             raw_sender,
         }
@@ -241,21 +250,26 @@ impl StripedAggMap {
             tags_hash,
             kind: MetricKind::Count,
             tags: &tags,
+            collided: std::cell::Cell::new(false),
         };
         let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
-        if let Some(AggSlot::Count(slot)) = guard.get_mut(&query) {
+        let found = guard.get_mut(&query);
+        self.count_collision(query.collided.get());
+        let slot = match found {
+            Some(slot) => slot,
+            None => self
+                .new_series(
+                    &mut guard,
+                    name,
+                    namespace,
+                    tags_hash,
+                    MetricKind::Count,
+                    tags.into_pairs(),
+                )
+                .into_mut(),
+        };
+        if let AggSlot::Count(slot) = slot {
             slot.record(delta);
-        } else {
-            let slot = CountSlot::new();
-            slot.record(delta);
-            let key = SeriesKey::new(
-                name,
-                namespace,
-                tags_hash,
-                MetricKind::Count,
-                tags.into_pairs(),
-            );
-            guard.insert(key, AggSlot::Count(slot));
         }
     }
 
@@ -327,21 +341,26 @@ impl StripedAggMap {
             tags_hash,
             kind: MetricKind::Gauge,
             tags: &tags,
+            collided: std::cell::Cell::new(false),
         };
         let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
-        if let Some(AggSlot::Gauge(slot)) = guard.get_mut(&query) {
+        let found = guard.get_mut(&query);
+        self.count_collision(query.collided.get());
+        let slot = match found {
+            Some(slot) => slot,
+            None => self
+                .new_series(
+                    &mut guard,
+                    name,
+                    namespace,
+                    tags_hash,
+                    MetricKind::Gauge,
+                    tags.into_pairs(),
+                )
+                .into_mut(),
+        };
+        if let AggSlot::Gauge(slot) = slot {
             slot.record(value);
-        } else {
-            let slot = GaugeSlot::new();
-            slot.record(value);
-            let key = SeriesKey::new(
-                name,
-                namespace,
-                tags_hash,
-                MetricKind::Gauge,
-                tags.into_pairs(),
-            );
-            guard.insert(key, AggSlot::Gauge(slot));
         }
     }
 
@@ -416,32 +435,35 @@ impl StripedAggMap {
             tags_hash,
             kind: MetricKind::Histogram,
             tags: &tags,
+            collided: std::cell::Cell::new(false),
         };
         let mut guard = self.stripes[combined as usize & STRIPE_MASK].lock();
-        let raw_tags = if let Some((key, slot)) = guard.get_key_value_mut(&query) {
-            if let AggSlot::Histogram(slot) = slot {
-                slot.record_batch(values);
+        let found = guard.get_key_value_mut(&query);
+        self.count_collision(query.collided.get());
+        let (slot, raw_tags) = match found {
+            Some((key, slot)) => (
+                slot,
+                self.raw_sender.as_ref().map(|_| Arc::clone(&key.tags_data)),
+            ),
+            None => {
+                let entry = self.new_series(
+                    &mut guard,
+                    name,
+                    namespace,
+                    tags_hash,
+                    MetricKind::Histogram,
+                    tags.into_pairs(),
+                );
+                let raw_tags = self
+                    .raw_sender
+                    .as_ref()
+                    .map(|_| Arc::clone(&entry.key().tags_data));
+                (entry.into_mut(), raw_tags)
             }
-            self.raw_sender.as_ref().map(|_| Arc::clone(&key.tags_data))
-        } else {
-            let slot = if self.aggregate_histograms {
-                let slot = HistogramSlot::new(self.max_buckets, self.initial_error);
-                slot.record_batch(values);
-                AggSlot::Histogram(slot)
-            } else {
-                AggSlot::RawDistribution
-            };
-            let key = SeriesKey::new(
-                name,
-                namespace,
-                tags_hash,
-                MetricKind::Histogram,
-                tags.into_pairs(),
-            );
-            let raw_tags = self.raw_sender.as_ref().map(|_| Arc::clone(&key.tags_data));
-            guard.insert(key, slot);
-            raw_tags
         };
+        if let AggSlot::Histogram(slot) = slot {
+            slot.record_batch(values);
+        }
         drop(guard);
         if let (Some(sender), Some(tags)) = (&self.raw_sender, raw_tags) {
             let send = |value, tags| {
@@ -462,6 +484,39 @@ impl StripedAggMap {
             }
             send(last, tags);
         }
+    }
+
+    #[inline(never)]
+    fn new_series<'a>(
+        &self,
+        map: &'a mut HashMap<SeriesKey, AggSlot>,
+        name: MetricName,
+        namespace: &'static [&'static str],
+        tags_hash: u64,
+        kind: MetricKind,
+        tags: TagPairs,
+    ) -> hashbrown::hash_map::OccupiedEntry<'a, SeriesKey, AggSlot> {
+        let key = SeriesKey::new(name, namespace, tags_hash, kind, tags);
+        let slot = match kind {
+            MetricKind::Count => AggSlot::Count(CountSlot::new()),
+            MetricKind::Gauge => AggSlot::Gauge(GaugeSlot::new()),
+            MetricKind::Histogram if self.aggregate_histograms => {
+                AggSlot::Histogram(HistogramSlot::new(self.max_buckets, self.initial_error))
+            }
+            MetricKind::Histogram => AggSlot::RawDistribution,
+        };
+        map.entry(key).or_insert_entry(slot)
+    }
+
+    #[inline]
+    fn count_collision(&self, collided: bool) {
+        if collided {
+            self.tag_hash_collisions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn tag_hash_collisions(&self) -> u64 {
+        self.tag_hash_collisions.load(Ordering::Relaxed)
     }
 
     pub(crate) fn dropped_raw_samples(&self) -> u64 {
@@ -626,6 +681,7 @@ mod tests {
             }
         }
 
+        assert!(map.tag_hash_collisions() >= 8);
         let mut metrics = map.flush();
         assert_eq!(
             metrics.len(),
